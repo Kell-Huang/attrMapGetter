@@ -10,9 +10,11 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -30,12 +32,12 @@ from PySide6.QtWidgets import (
 )
 
 from core import api as pu_api
+from core import login as pu_login
+from core import secret_store
 from core import session as pu_session
 from core import twig
 from core.credentials import CredentialsError, load_credentials, redact_token
 from core.models import (
-    SETTLE_MAX,
-    SETTLE_MIN,
     Channel,
     PipelineOptions,
     Project,
@@ -44,6 +46,7 @@ from core.models import (
 )
 from core.pipeline import STAGE_DONE, STAGE_FETCHING, STAGE_PARSING, STAGE_WRITING
 from core.reporter import ERRORS_FILENAME
+from core.settings import resolve_path, section
 
 from .worker import PipelineWorker
 
@@ -118,88 +121,376 @@ class _ApiWorker(QThread):
 
 
 class LoginWorker(QThread):
-    """Run pu_session.capture_session off the GUI thread."""
+    """Drive core.login.LoginFlow off the GUI thread."""
 
-    browser_opened = Signal()
-    finished_ok = Signal(object)  # Path
+    step_required = Signal(object)  # LoginStep
+    finished_ok = Signal(object)  # dict: auth_file / message / cookies / email
     failed = Signal(str)
 
     def __init__(self, auth_file: Path, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._auth_file = auth_file
-        self._confirmed = threading.Event()
+        self._email = ""
+        self._password: str | None = None
+        self._answer: tuple[str, ...] | None = None
+        self._answer_ready = threading.Event()
         self._cancelled = threading.Event()
 
-    def confirm(self) -> None:
-        self._confirmed.set()
+    @property
+    def email(self) -> str:
+        return self._email
+
+    def set_credentials(self, email: str, password: str) -> None:
+        self._email = email.strip()
+        self._password = password
+
+    def submit_login(self, email: str, password: str) -> None:
+        self._email = email.strip()
+        self._answer = ("login", self._email, password)
+        self._answer_ready.set()
+
+    def submit_value(self, value: str) -> None:
+        self._answer = ("value", value)
+        self._answer_ready.set()
 
     def cancel(self) -> None:
         self._cancelled.set()
-        self._confirmed.set()  # unblock the wait in capture_session
+        self._answer = None
+        self._answer_ready.set()
+
+    def _request(self, step: pu_login.LoginStep) -> tuple[str, ...] | None:
+        if self._cancelled.is_set():
+            return None
+        self._answer_ready.clear()
+        if self._cancelled.is_set():
+            return None
+        self.step_required.emit(step)
+        self._answer_ready.wait()
+        self._answer_ready.clear()
+        answer = self._answer
+        self._answer = None
+        return answer
 
     def run(self) -> None:  # noqa: D401
+        flow = pu_login.LoginFlow(
+            url=pu_login.DEFAULT_URL,
+            out=self._auth_file,
+            remember=True,
+            email=self._email or None,
+        )
         try:
-            pu_session.capture_session(
-                self._auth_file,
-                on_browser_opened=self.browser_opened.emit,
-                confirmed=self._confirmed,
-                cancelled=self._cancelled,
-            )
-        except RuntimeError as exc:
-            self.failed.emit(str(exc))
-            return
+            step = flow.start()
+            while step.kind not in ("done", "error"):
+                if self._cancelled.is_set():
+                    return
+                # Use the credentials collected on the first screen directly
+                # when Keycloak asks for them without an error.
+                if step.kind == "username" and not step.error and self._email:
+                    step = flow.submit(self._email)
+                    continue
+                if (
+                    step.kind == "password"
+                    and not step.error
+                    and self._password is not None
+                ):
+                    if self._email:
+                        flow.set_email(self._email)
+                    password = self._password
+                    self._password = None
+                    step = flow.submit(password)
+                    continue
+
+                answer = self._request(step)
+                if answer is None or self._cancelled.is_set():
+                    return
+                if answer[0] == "login":
+                    _tag, email, password = answer
+                    self._email = email
+                    if step.kind == "username":
+                        self._password = password
+                        step = flow.submit(email)
+                    else:
+                        flow.set_email(email)
+                        step = flow.submit(password)
+                else:
+                    step = flow.submit(answer[1])
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            if not self._cancelled.is_set():
+                self.failed.emit(f"{type(exc).__name__}: {exc}")
             return
-        self.finished_ok.emit(self._auth_file)
+
+        if self._cancelled.is_set():
+            return
+        if step.kind == "error":
+            self.failed.emit(step.error or step.message or "Login failed")
+            return
+        self.finished_ok.emit(
+            {
+                "auth_file": self._auth_file,
+                "message": step.message,
+                "cookies": step.cookies,
+                "email": self._email,
+            }
+        )
 
 
 class LoginDialog(QDialog):
     """
-    Modal prompt shown while the user logs in via the headed browser.
+    Modal two-step login dialog (email + password, then authenticator code).
 
-    The [I have logged in] button is disabled until the browser
-    signals that the login page has loaded.
+    The worker drives `core.login.LoginFlow`; this dialog only collects the
+    current step and reports errors.
     """
 
-    def __init__(self, worker: LoginWorker, parent=None) -> None:
+    def __init__(
+        self,
+        worker: LoginWorker,
+        initial_email: str = "",
+        initial_password: str = "",
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._worker = worker
+        self._started = False
+        self._mode = "login"
+        self._worker.step_required.connect(self.show_step)
         self.setWindowTitle("Login to Productsup")
         self.setModal(True)
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
 
-        text = QLabel(
-            "A browser window is opening.\n\n"
-            "Wait for [I have logged in] below to become enabled, then "
-            "log in to Productsup in that browser window. Once you can "
-            "see the projects list, click [I have logged in]."
+        self._heading = QLabel("Login to Productsup")
+        self._heading.setWordWrap(True)
+        layout.addWidget(self._heading)
+
+        self._hint = QLabel("Enter your Productsup email and password.")
+        self._hint.setWordWrap(True)
+        layout.addWidget(self._hint)
+
+        # -- email + password panel -------------------------------------
+        self._login_panel = QWidget(self)
+        login_form = QFormLayout(self._login_panel)
+        login_form.setContentsMargins(0, 0, 0, 0)
+        login_form.setSpacing(8)
+
+        self._email_edit = QLineEdit(initial_email)
+        self._email_edit.setPlaceholderText("name@company.com")
+        self._password_edit = QLineEdit()
+        self._password_edit.setEchoMode(QLineEdit.Password)
+        self._password_edit.setPlaceholderText("Password")
+        if initial_password:
+            self._password_edit.setText(initial_password)
+        self._show_password = QCheckBox("Show password")
+        self._show_password.toggled.connect(self._on_show_password)
+        self._remember_password_check = QCheckBox(
+            "Remember password on this computer"
         )
-        text.setWordWrap(True)
-        layout.addWidget(text)
+        self._remember_password_check.setToolTip(
+            "Encrypted with Windows DPAPI; only your Windows user account "
+            "on this machine can decrypt it."
+        )
+        self._remember_password_check.setChecked(secret_store.is_supported())
+        self._remember_password_check.setVisible(secret_store.is_supported())
+
+        login_form.addRow("Email", self._email_edit)
+        login_form.addRow("Password", self._password_edit)
+        login_form.addRow("", self._show_password)
+        login_form.addRow("", self._remember_password_check)
+        layout.addWidget(self._login_panel)
+
+        # -- authenticator code panel -----------------------------------
+        self._otp_panel = QWidget(self)
+        otp_form = QFormLayout(self._otp_panel)
+        otp_form.setContentsMargins(0, 0, 0, 0)
+        otp_form.setSpacing(8)
+        self._otp_edit = QLineEdit()
+        self._otp_edit.setPlaceholderText("6-digit code")
+        self._otp_edit.setMaxLength(12)
+        otp_form.addRow("Code", self._otp_edit)
+        layout.addWidget(self._otp_panel)
+
+        # -- verification method chooser --------------------------------
+        self._select_panel = QWidget(self)
+        select_form = QFormLayout(self._select_panel)
+        select_form.setContentsMargins(0, 0, 0, 0)
+        select_form.setSpacing(8)
+        self._select_combo = QComboBox()
+        select_form.addRow("Method", self._select_combo)
+        layout.addWidget(self._select_panel)
+
+        self._status_label = QLabel("")
+        self._status_label.setWordWrap(True)
+        layout.addWidget(self._status_label)
+
+        self._error_label = QLabel("")
+        self._error_label.setWordWrap(True)
+        self._error_label.setStyleSheet("color: #C62828;")
+        layout.addWidget(self._error_label)
 
         buttons = QDialogButtonBox(self)
-        self._confirm_btn = buttons.addButton(
-            "I have logged in", QDialogButtonBox.AcceptRole
+        self._primary_btn = buttons.addButton(
+            "Login", QDialogButtonBox.AcceptRole
         )
         self._cancel_btn = buttons.addButton("Cancel", QDialogButtonBox.RejectRole)
-        self._confirm_btn.setEnabled(False)
         self._cancel_btn.clicked.connect(self.reject)
-        self._confirm_btn.clicked.connect(self._on_confirm)
+        self._primary_btn.clicked.connect(self._on_primary)
         layout.addWidget(buttons)
 
-    def _on_confirm(self) -> None:
-        self._worker.confirm()
-        self.accept()
+        self._email_edit.returnPressed.connect(self._on_primary)
+        self._password_edit.returnPressed.connect(self._on_primary)
+        self._otp_edit.returnPressed.connect(self._on_primary)
 
-    def enable_confirm(self) -> None:
-        self._confirm_btn.setEnabled(True)
+        self._show_panel("login")
+        self._status_label.setVisible(False)
+        self._error_label.setVisible(False)
+
+        if initial_email:
+            self._password_edit.setFocus()
+        else:
+            self._email_edit.setFocus()
+
+    # -- worker -> dialog ----------------------------------------------
+
+    def _clear_secrets(self) -> None:
+        self._password_edit.clear()
+        self._otp_edit.clear()
+
+    def persist_credentials(self, fallback_email: str = "") -> tuple[bool, str]:
+        """Save or clear the saved login according to the checkbox state."""
+        email = (
+            self._worker.email
+            or self._email_edit.text().strip()
+            or fallback_email
+        )
+        password = self._password_edit.text()
+        try:
+            if self._remember_password_check.isChecked() and secret_store.is_supported():
+                if email and password:
+                    secret_store.save_saved_login(email, password)
+                    return True, "Password saved securely (Windows DPAPI)."
+                return False, "Password not saved: email or password is empty."
+            secret_store.clear_saved_login()
+            return True, ""
+        except secret_store.SecretStoreError as exc:
+            return False, f"Could not update saved password: {exc}"
+
+    def accept(self) -> None:
+        self._clear_secrets()
+        super().accept()
+
+    def reject(self) -> None:
+        self._clear_secrets()
+        super().reject()
+
+    def show_step(self, step: pu_login.LoginStep) -> None:
+        """Show the next input the worker is waiting for."""
+        self._set_busy(False)
+        self._set_error(step.error)
+
+        if step.kind in ("username", "password"):
+            self._show_panel("login")
+            self._heading.setText("Login to Productsup")
+            self._hint.setText("Enter your Productsup email and password.")
+            self._primary_btn.setText("Login")
+            if not self._email_edit.text().strip() and self._worker.email:
+                self._email_edit.setText(self._worker.email)
+            self._password_edit.clear()
+            if self._email_edit.text().strip():
+                self._password_edit.setFocus()
+            else:
+                self._email_edit.setFocus()
+        elif step.kind == "otp":
+            self._show_panel("otp")
+            self._heading.setText("Two-factor authentication")
+            self._hint.setText(
+                "Enter the code from your authenticator app."
+            )
+            self._primary_btn.setText("Verify")
+            self._otp_edit.clear()
+            self._otp_edit.setFocus()
+        elif step.kind == "select":
+            self._show_panel("select")
+            self._heading.setText("Choose verification method")
+            self._hint.setText("Select how you want to verify your account.")
+            self._primary_btn.setText("Continue")
+            self._select_combo.clear()
+            self._select_combo.addItems(list(step.options))
+            self._select_combo.setFocus()
+
+    # -- UI events ------------------------------------------------------
+
+    def _show_panel(self, mode: str) -> None:
+        self._mode = mode
+        self._login_panel.setVisible(mode == "login")
+        self._otp_panel.setVisible(mode == "otp")
+        self._select_panel.setVisible(mode == "select")
+
+    def _on_show_password(self, checked: bool) -> None:
+        self._password_edit.setEchoMode(
+            QLineEdit.Normal if checked else QLineEdit.Password
+        )
+
+    def _set_error(self, message: str) -> None:
+        self._error_label.setText(message)
+        self._error_label.setVisible(bool(message))
+
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        self._email_edit.setEnabled(not busy)
+        self._password_edit.setEnabled(not busy)
+        self._show_password.setEnabled(not busy)
+        self._remember_password_check.setEnabled(not busy)
+        self._otp_edit.setEnabled(not busy)
+        self._select_combo.setEnabled(not busy)
+        self._primary_btn.setEnabled(not busy)
+        if busy:
+            self._set_error("")
+            self._status_label.setText(message)
+            self._status_label.setVisible(bool(message))
+        else:
+            self._status_label.setVisible(False)
+            self._status_label.setText("")
+
+    def _on_primary(self) -> None:
+        if not self._primary_btn.isEnabled():
+            return
+        if self._mode == "login":
+            email = self._email_edit.text().strip()
+            password = self._password_edit.text()
+            if not email:
+                self._set_error("Please enter your email.")
+                self._email_edit.setFocus()
+                return
+            if not password:
+                self._set_error("Please enter your password.")
+                self._password_edit.setFocus()
+                return
+            self._set_busy(True, "Verifying your account ...")
+            if not self._started:
+                self._started = True
+                self._worker.set_credentials(email, password)
+                self._worker.start()
+            else:
+                self._worker.submit_login(email, password)
+        elif self._mode == "otp":
+            code = self._otp_edit.text().strip()
+            if not code:
+                self._set_error("Please enter the authenticator code.")
+                self._otp_edit.setFocus()
+                return
+            self._set_busy(True, "Verifying code ...")
+            self._worker.submit_value(code)
+        elif self._mode == "select":
+            if self._select_combo.count() == 0:
+                self._set_error("No verification method available.")
+                return
+            self._set_busy(True, "Submitting ...")
+            self._worker.submit_value(str(self._select_combo.currentIndex() + 1))
 
 
 class AttrMapGetterWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, opts: PipelineOptions | None = None) -> None:
         super().__init__()
         self.setWindowTitle(APP_TITLE)
         self.setObjectName("mainWindow")
@@ -220,7 +511,6 @@ class AttrMapGetterWindow(QMainWindow):
 
         self._suppress_changed = False
         self._suppress_expand = False
-        self._suppress_expand = False
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(200)
@@ -234,12 +524,38 @@ class AttrMapGetterWindow(QMainWindow):
         self._active_reports_dir: Path | None = None
         # Login state and worker.
         self._session_ok: bool = False
+        self._last_login_email: str = ""
         self._login_worker: LoginWorker | None = None
         self._login_dialog: LoginDialog | None = None
 
         self._build_ui()
+        self._apply_initial_options(opts)
 
         QTimer.singleShot(0, self._bootstrap)
+
+    def _apply_initial_options(self, opts: PipelineOptions | None) -> None:
+        """Apply CLI-provided options to the Options card widgets."""
+        if opts is None:
+            return
+        self._refresh_check.setChecked(bool(opts.refresh))
+        self._out_edit.setText(str(opts.out_dir))
+        self._rulebox_attrs_edit.setText(", ".join(opts.rulebox_attrs or ()))
+
+        stages = tuple(opts.rulebox_stages or ())
+        master = bool(stages)
+        intermediate = master and "intermediate" in stages
+        # Block signals while setting initial state so the intermediate
+        # confirmation dialog is not shown at startup; sync enabled state
+        # explicitly afterwards.
+        self._rulebox_check.blockSignals(True)
+        self._rulebox_inter_check.blockSignals(True)
+        try:
+            self._rulebox_check.setChecked(master)
+            self._rulebox_inter_check.setChecked(intermediate)
+        finally:
+            self._rulebox_check.blockSignals(False)
+            self._rulebox_inter_check.blockSignals(False)
+        self._on_rulebox_toggled(master)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -279,7 +595,7 @@ class AttrMapGetterWindow(QMainWindow):
         self._start_button = QPushButton("Start")
         self._start_button.clicked.connect(self._on_start_clicked)
 
-        self._login_button = QPushButton("Log in")
+        self._login_button = QPushButton("Login")
         self._login_button.setProperty("secondary", True)
         self._login_button.clicked.connect(self._on_login_clicked)
 
@@ -359,26 +675,45 @@ class AttrMapGetterWindow(QMainWindow):
         form_layout.setSpacing(12)
 
         self._refresh_check = QCheckBox("Force refresh HTML (ignore cache)")
-        self._headless_check = QCheckBox("Run browser headless")
         self._refresh_check.setChecked(False)
-        self._headless_check.setChecked(False)
 
-        settle_row = QHBoxLayout()
-        settle_row.setSpacing(8)
-        settle_label = QLabel("Settle seconds:")
-        settle_label.setObjectName("sectionLabel")
-        self._settle_edit = QLineEdit("15")
-        self._settle_edit.setObjectName("searchInput")
-        self._settle_edit.setFixedWidth(60)
-        settle_row.addWidget(settle_label)
-        settle_row.addWidget(self._settle_edit)
-        settle_row.addStretch(1)
+        self._rulebox_check = QCheckBox(
+            "Fetch rulebox details (adds Ruleboxes sheet; slower)"
+        )
+        self._rulebox_check.setChecked(False)
+        self._rulebox_check.setToolTip(
+            "When off, focus pages for ruleboxes are skipped, so the run "
+            "finishes faster and the Ruleboxes sheet is omitted."
+        )
+        self._rulebox_inter_check = QCheckBox(
+            "Also intermediate-stage ruleboxes (may increase processing time)"
+        )
+        self._rulebox_inter_check.setChecked(False)
+        self._rulebox_inter_check.setEnabled(False)
+
+        rulebox_attrs_row = QHBoxLayout()
+        rulebox_attrs_row.setSpacing(8)
+        self._rulebox_attrs_label = QLabel("Rulebox attrs:")
+        self._rulebox_attrs_label.setObjectName("sectionLabel")
+        self._rulebox_attrs_label.setEnabled(False)
+        self._rulebox_attrs_edit = QLineEdit()
+        self._rulebox_attrs_edit.setObjectName("searchInput")
+        self._rulebox_attrs_edit.setPlaceholderText(
+            "optional, comma-separated; empty = all attrs with ruleboxes"
+        )
+        self._rulebox_attrs_edit.setEnabled(False)
+        self._rulebox_check.toggled.connect(self._on_rulebox_toggled)
+        self._rulebox_inter_check.toggled.connect(
+            self._on_rulebox_intermediate_toggled
+        )
+        rulebox_attrs_row.addWidget(self._rulebox_attrs_label)
+        rulebox_attrs_row.addWidget(self._rulebox_attrs_edit, 1)
 
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
         out_label = QLabel("Output dir:")
         out_label.setObjectName("sectionLabel")
-        self._out_edit = QLineEdit("output")
+        self._out_edit = QLineEdit(str(resolve_path(section("paths")["out_dir"])))
         self._out_edit.setObjectName("searchInput")
         browse_btn = _make_secondary_button("Browse ...")
         browse_btn.clicked.connect(self._on_browse_out_dir)
@@ -387,8 +722,9 @@ class AttrMapGetterWindow(QMainWindow):
         out_row.addWidget(browse_btn)
 
         form_layout.addWidget(self._refresh_check)
-        form_layout.addWidget(self._headless_check)
-        form_layout.addLayout(settle_row)
+        form_layout.addWidget(self._rulebox_check)
+        form_layout.addWidget(self._rulebox_inter_check)
+        form_layout.addLayout(rulebox_attrs_row)
         form_layout.addLayout(out_row)
 
         layout.addLayout(form_layout)
@@ -468,7 +804,7 @@ class AttrMapGetterWindow(QMainWindow):
         else:
             self._log(
                 "WARNING",
-                "pu_auth.json not found. Click [Log in] to authenticate.",
+                "pu_auth.json not found. Click [Login] to authenticate.",
             )
             self._set_status_value("Not logged in", "error")
 
@@ -864,12 +1200,38 @@ class AttrMapGetterWindow(QMainWindow):
         if chosen:
             self._out_edit.setText(chosen)
 
-    def _settle_seconds(self) -> int:
-        try:
-            value = int(self._settle_edit.text().strip() or "15")
-        except ValueError:
-            value = 15
-        return max(SETTLE_MIN, min(SETTLE_MAX, value))
+    def _on_rulebox_toggled(self, checked: bool) -> None:
+        self._rulebox_inter_check.setEnabled(checked)
+        self._rulebox_attrs_label.setEnabled(checked)
+        self._rulebox_attrs_edit.setEnabled(checked)
+        if not checked:
+            self._rulebox_inter_check.blockSignals(True)
+            self._rulebox_inter_check.setChecked(False)
+            self._rulebox_inter_check.blockSignals(False)
+
+    def _on_rulebox_intermediate_toggled(self, checked: bool) -> None:
+        if not checked:
+            return
+        was_master_checked = self._rulebox_check.isChecked()
+        if not was_master_checked:
+            self._rulebox_check.setChecked(True)
+        answer = QMessageBox.question(
+            self,
+            "May increase processing time",
+            "Fetching intermediate-stage ruleboxes may significantly "
+            "increase processing time because additional focus pages are "
+            "requested for each channel.\n\nContinue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            self._rulebox_inter_check.blockSignals(True)
+            self._rulebox_inter_check.setChecked(False)
+            self._rulebox_inter_check.blockSignals(False)
+            if not was_master_checked:
+                # Restore the master toggle that was switched on only to
+                # allow checking the intermediate option.
+                self._rulebox_check.setChecked(False)
 
     def _iter_channel_items(self):
         root = self._tree.invisibleRootItem()
@@ -926,7 +1288,7 @@ class AttrMapGetterWindow(QMainWindow):
         if enabled:
             self._start_button.setToolTip("")
         elif not logged_in:
-            self._start_button.setToolTip("Please log in to Productsup first.")
+            self._start_button.setToolTip("Please click Login to Productsup first.")
         elif not has_selection:
             self._start_button.setToolTip(
                 "Please check at least one channel, site, or project first."
@@ -979,11 +1341,24 @@ class AttrMapGetterWindow(QMainWindow):
             )
             return
 
+        rulebox_stages: list[str] = []
+        if self._rulebox_check.isChecked():
+            rulebox_stages.append("export")
+            if self._rulebox_inter_check.isChecked():
+                rulebox_stages.append("intermediate")
+        rulebox_attrs = tuple(
+            part.strip()
+            for part in self._rulebox_attrs_edit.text().split(",")
+            if part.strip()
+        )
         opts = PipelineOptions(
-            out_dir=Path(self._out_edit.text().strip() or "output"),
+            out_dir=Path(
+                self._out_edit.text().strip()
+                or resolve_path(section("paths")["out_dir"])
+            ),
             refresh=self._refresh_check.isChecked(),
-            headless=self._headless_check.isChecked(),
-            settle_seconds=self._settle_seconds(),
+            rulebox_stages=tuple(rulebox_stages),
+            rulebox_attrs=rulebox_attrs,
         )
         self._active_reports_dir = opts.report_dir
 
@@ -1077,7 +1452,12 @@ class AttrMapGetterWindow(QMainWindow):
             "INFO",
             f"Starting pipeline: {len(selections)} channel(s), "
             f"out_dir={opts.out_dir}, refresh={opts.refresh}, "
-            f"headless={opts.headless}, settle={opts.settle_seconds}s",
+            f"rulebox={'+'.join(opts.rulebox_stages) or 'off'}"
+            + (
+                f" ({', '.join(opts.rulebox_attrs)})"
+                if opts.rulebox_attrs
+                else ""
+            ),
         )
 
         self._worker = PipelineWorker(selections, opts)
@@ -1093,15 +1473,17 @@ class AttrMapGetterWindow(QMainWindow):
     # -- login ---------------------------------------------------------
 
     def _refresh_login_button(self) -> None:
-        """Update the [Log in] button label and styling."""
+        """Update the login button label and styling."""
         if self._session_ok:
-            self._login_button.setText("Re-login")
+            self._login_button.setText("Login")
             self._login_button.setProperty("flat", True)
             self._login_button.setProperty("secondary", False)
+            self._login_button.setToolTip("Your session is active. Click to login again.")
         else:
-            self._login_button.setText("Log in")
+            self._login_button.setText("Login")
             self._login_button.setProperty("flat", False)
             self._login_button.setProperty("secondary", True)
+            self._login_button.setToolTip("")
         style = self._login_button.style()
         style.unpolish(self._login_button)
         style.polish(self._login_button)
@@ -1115,7 +1497,7 @@ class AttrMapGetterWindow(QMainWindow):
                 QMessageBox.information(
                     self,
                     "Login in progress",
-                    "A login window is already open.",
+                    "A login is already in progress.",
                 )
                 return
             old = self._login_worker
@@ -1125,30 +1507,45 @@ class AttrMapGetterWindow(QMainWindow):
             old.deleteLater()
 
         auth_file = pu_session.DEFAULT_AUTH_FILE
+        saved_email = ""
+        saved_password = ""
+        try:
+            saved = secret_store.load_saved_login()
+        except secret_store.SecretStoreError as exc:
+            saved = None
+            self._log("WARNING", f"Saved password ignored: {exc}")
+        if saved:
+            saved_email, saved_password = saved
         worker = LoginWorker(auth_file, parent=self)
-        worker.browser_opened.connect(self._on_login_browser_opened)
+        dialog = LoginDialog(
+            worker,
+            initial_email=saved_email or self._last_login_email,
+            initial_password=saved_password,
+            parent=self,
+        )
         worker.finished_ok.connect(self._on_login_finished)
         worker.failed.connect(self._on_login_failed)
         self._login_worker = worker
-
-        dialog = LoginDialog(worker, self)
         self._login_dialog = dialog
-        worker.start()
         result = dialog.exec()
         self._login_dialog = None
 
         if result != QDialog.Accepted:
-            # User closed the dialog without confirming. Cancel the
-            # worker if it is still alive; it may already have failed
-            # and been cleaned up by _on_login_failed.
+            # User closed the dialog (or login failed) before success.
+            # Stop the worker if it is still waiting for input; network
+            # requests already in flight finish on their own.
             if worker.isRunning():
+                self._drop_login_worker(worker)
+                worker.blockSignals(True)
                 worker.cancel()
+                worker.wait(2000)
+        dialog.deleteLater()
 
     @staticmethod
     def _drop_login_worker(worker: LoginWorker) -> None:
         """Disconnect every signal from a stale worker."""
         for signal in (
-            worker.browser_opened,
+            worker.step_required,
             worker.finished_ok,
             worker.failed,
         ):
@@ -1157,27 +1554,56 @@ class AttrMapGetterWindow(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
 
-    def _on_login_browser_opened(self) -> None:
-        self._log(
-            "INFO",
-            "Browser opened. Please log in to Productsup.",
-        )
-        if self._login_dialog is not None:
-            self._login_dialog.enable_confirm()
-
-    def _on_login_finished(self, auth_file) -> None:
+    def _on_login_finished(self, payload) -> None:
         # Do NOT clear self._login_worker here. The worker object stays
         # referenced until _on_login_clicked is called for the next
         # login; that method handles disconnect + deleteLater.
-        self._log("INFO", f"Login captured: {auth_file}")
+        if isinstance(payload, dict):
+            auth_file = payload.get("auth_file")
+            message = payload.get("message", "")
+            email = payload.get("email", "")
+            cookies = payload.get("cookies") or ()
+        else:
+            auth_file = payload
+            message = ""
+            email = ""
+            cookies = ()
+        if email:
+            self._last_login_email = email
+        self._log("INFO", message or f"Login captured: {auth_file}")
+        if email:
+            self._log("INFO", f"Logged in as {email}")
         self._session_ok = True
         self._refresh_login_button()
         self._set_status_value("Ready", "ready")
+        remember_note = ""
+        if self._login_dialog is not None:
+            ok, note = self._login_dialog.persist_credentials(email)
+            if note:
+                self._log("INFO" if ok else "WARNING", note)
+                if ok:
+                    remember_note = note
+            self._login_dialog.accept()
         # Only reload the tree if it is empty; otherwise preserve the
         # user's existing expansion and selection state.
         if self._tree.topLevelItemCount() == 0:
             self._load_projects()
         self._refresh_start_enabled()
+
+        lines = ["Login successful."]
+        if email:
+            lines.append(f"Logged in as {email}.")
+        if cookies:
+            lines.append(f"Saved {len(cookies)} session cookie(s) to {auth_file}.")
+        if message:
+            lines.append(message)
+        if remember_note:
+            lines.append(remember_note)
+        summary = "\n".join(lines)
+        QTimer.singleShot(
+            0,
+            lambda: QMessageBox.information(self, "Login successful", summary),
+        )
 
     def _on_login_failed(self, message: str) -> None:
         # Do NOT clear self._login_worker here; see _on_login_finished.
@@ -1265,7 +1691,11 @@ class AttrMapGetterWindow(QMainWindow):
         reports_dir = (
             self._active_reports_dir
             if self._active_reports_dir is not None
-            else Path(self._out_edit.text().strip() or "output") / "reports"
+            else Path(
+                self._out_edit.text().strip()
+                or resolve_path(section("paths")["out_dir"])
+            )
+            / "reports"
         )
 
         if report_paths:
@@ -1296,7 +1726,7 @@ class AttrMapGetterWindow(QMainWindow):
                 f"{len(auth_failures)} channel(s) failed with a "
                 f"403/401 error.\n\n"
                 f"The Productsup session may have expired.\n\n"
-                f"Log in again now?",
+                f"Login again now?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes,
             )
@@ -1365,24 +1795,19 @@ class AttrMapGetterWindow(QMainWindow):
 
 
 def _load_stylesheet(app: QApplication) -> None:
-    candidates = [
-        Path("style.qss"),
-        Path(__file__).resolve().parent.parent / "style.qss",
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            try:
-                with candidate.open("r", encoding="utf-8") as handle:
-                    app.setStyleSheet(handle.read())
-                return
-            except OSError:
-                continue
+    style_file = resolve_path(section("paths")["style_file"])
+    if style_file.exists():
+        try:
+            with style_file.open("r", encoding="utf-8") as handle:
+                app.setStyleSheet(handle.read())
+        except OSError:
+            pass
 
 
-def run(opts: PipelineOptions | None = None) -> int:  # noqa: ARG001
+def run(opts: PipelineOptions | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
     _load_stylesheet(app)
-    window = AttrMapGetterWindow()
+    window = AttrMapGetterWindow(opts)
     window.show()
     return app.exec()

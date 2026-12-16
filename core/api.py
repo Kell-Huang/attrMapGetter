@@ -3,7 +3,15 @@ from __future__ import annotations
 import requests
 
 from .credentials import redact_token
+from .http_retry import DEFAULT_BACKOFF, DEFAULT_RETRIES, request_with_retry
 from .models import Channel, Project, Site
+from .settings import section
+
+_endpoints = section("endpoints")
+API_PROJECTS = str(_endpoints["api_projects"])
+API_SITES = str(_endpoints["api_sites"])
+API_CHANNELS = str(_endpoints["api_channels"])
+API_TIMEOUT = tuple(section("http")["api_timeout"])
 
 
 class PuApiError(Exception):
@@ -34,7 +42,10 @@ class PuApiClient:
         self,
         token: str,
         base_url: str,
-        timeout: tuple[int, int] = (5, 30),
+        timeout: tuple[int, int] = API_TIMEOUT,
+        *,
+        retries: int = DEFAULT_RETRIES,
+        backoff: float = DEFAULT_BACKOFF,
     ) -> None:
         if not isinstance(token, str) or not token.strip():
             raise ValueError("token must be a non-empty string")
@@ -43,6 +54,9 @@ class PuApiClient:
         self._token = token.strip()
         self._base_url = base_url.strip().rstrip("/")
         self._timeout = timeout
+        self._retries = retries
+        self._backoff = backoff
+        self._session = requests.Session()
 
     # -- internal ---------------------------------------------------------
 
@@ -50,8 +64,12 @@ class PuApiClient:
         """GET a JSON endpoint. Raises PuAuthError / PuHttpError."""
         url = f"{self._base_url}{path}"
         try:
-            response = requests.get(
+            response = request_with_retry(
+                self._session,
+                "GET",
                 url,
+                retries=self._retries,
+                backoff=self._backoff,
                 headers={"X-Auth-Token": self._token},
                 timeout=self._timeout,
             )
@@ -82,10 +100,10 @@ class PuApiClient:
     # -- public -----------------------------------------------------------
 
     def list_projects(self) -> list[Project]:
-        data = self._get("/platform/v2/projects")
+        data = self._get(API_PROJECTS)
         raw = data.get("Projects") or []
         if not isinstance(raw, list):
-            raise PuHttpError("/platform/v2/projects: 'Projects' is not a list")
+            raise PuHttpError(f"{API_PROJECTS}: 'Projects' is not a list")
 
         result: list[Project] = []
         for entry in raw:
@@ -102,12 +120,11 @@ class PuApiClient:
             raise ValueError("project_id must be a non-empty string")
         project_id = project_id.strip()
 
-        data = self._get(f"/platform/v2/projects/{project_id}/sites")
+        path = API_SITES.format(project_id=project_id)
+        data = self._get(path)
         raw = data.get("Sites") or []
         if not isinstance(raw, list):
-            raise PuHttpError(
-                f"/platform/v2/projects/{project_id}/sites: " "'Sites' is not a list"
-            )
+            raise PuHttpError(f"{path}: 'Sites' is not a list")
 
         result: list[Site] = []
         for entry in raw:
@@ -145,12 +162,11 @@ class PuApiClient:
         if not site.id:
             raise ValueError("site.id must be non-empty")
 
-        data = self._get(f"/platform/v2/sites/{site.id}/channels")
+        path = API_CHANNELS.format(site_id=site.id)
+        data = self._get(path)
         raw = data.get("Channels") or []
         if not isinstance(raw, list):
-            raise PuHttpError(
-                f"/platform/v2/sites/{site.id}/channels: " "'Channels' is not a list"
-            )
+            raise PuHttpError(f"{path}: 'Channels' is not a list")
 
         result: list[Channel] = []
         for entry in raw:

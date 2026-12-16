@@ -3,19 +3,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .settings import resolve_path, section
+
+_hosts = section("hosts")
+_paths = section("paths")
+_pipeline = section("http")["pipeline"]
+
 # REST API host. Overridable via credentials.json's "base_url".
-DEFAULT_API_BASE_URL = "https://platform.productsup.com"
+DEFAULT_API_BASE_URL = str(_hosts["api_base_url"]).rstrip("/")
 
-# Dataflow page host. This is the host pu_login.py authenticates against,
-# and the host that pu_auth.json cookies belong to. It must match the
-# host that test_playwright.py hard-codes, i.e. platform.productsup.com.
-DATAFLOW_BASE_URL = "https://platform.productsup.com"
+# Dataflow page host. The host that pu_auth.json cookies belong to.
+DATAFLOW_BASE_URL = str(_hosts["dataflow_base_url"]).rstrip("/")
 
-# Bounds for PipelineOptions.settle_seconds. Shared by main.py
-# (argument validation) and ui.gui (input clamping) so the two entry
-# points accept the same range.
-SETTLE_MIN = 0
-SETTLE_MAX = 600
+# Default cookie storage file written by the login flow.
+DEFAULT_AUTH_FILE = resolve_path(_paths["auth_file"])
 
 
 def make_dataflow_url(
@@ -118,6 +119,8 @@ class ChannelResult:
     # Indexes into `rows` that were added by core.twig (Text Template
     # references). Empty when the channel has no Text Template rules.
     twig_rows: set[int] = field(default_factory=set)
+    # Applied rulebox details from core.rulebox (empty when not requested).
+    ruleboxes: list = field(default_factory=list)
 
     def __setattr__(self, name: str, value: object) -> None:
         # Guard: selection must not be replaced after construction.
@@ -136,14 +139,17 @@ class ChannelResult:
 class PipelineOptions:
     """Runtime options for core.pipeline.run()."""
 
-    out_dir: Path = field(default_factory=lambda: Path("output"))
+    out_dir: Path = field(default_factory=lambda: resolve_path(_paths["out_dir"]))
     refresh: bool = False
-    headless: bool = False
-    settle_seconds: int = 15
-    max_retries: int = 1
-    retry_wait: float = 2.0
+    max_retries: int = int(_pipeline["max_retries"])
+    retry_wait: float = float(_pipeline["retry_wait"])
     # Resolve Text Template Twig references (adds focus-page requests).
     twig_enabled: bool = True
+    # Rulebox detail retrieval. Empty tuple = disabled. Values are subsets
+    # of ("export", "intermediate"); non-empty rulebox_attrs limits which
+    # attribute names are fetched (empty = all attributes with ruleboxes).
+    rulebox_stages: tuple[str, ...] = ()
+    rulebox_attrs: tuple[str, ...] = ()
 
     @property
     def html_dir(self) -> Path:
@@ -154,6 +160,11 @@ class PipelineOptions:
     def twig_cache_dir(self) -> Path:
         """Where per-channel Twig template caches live."""
         return self.out_dir / "cache" / "twig"
+
+    @property
+    def rulebox_cache_dir(self) -> Path:
+        """Where rulebox detail caches live (separate from Twig)."""
+        return self.out_dir / "cache" / "rulebox"
 
     @property
     def report_dir(self) -> Path:

@@ -23,38 +23,23 @@ import html as htmllib
 import json
 import re
 import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-import requests
-
+from . import focus
 from .models import ChannelResult, PipelineOptions
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
-FOCUS_HOST = "https://dataflow.productsup.com"
-
-# intermediate focus pages address the attribute by name; export focus pages
-# address it by field id (e.g. "c:149650944").
-FOCUS_INTERMEDIATE = (
-    FOCUS_HOST + "/index/slimedit/site/{site}/channel/{chan}/if/{attr}/focus/intermediate"
-)
-FOCUS_EXPORT = (
-    FOCUS_HOST + "/index/slimedit/site/{site}/channel/{chan}/ef/{field}/focus/export"
-)
-
-STAGE_INTERMEDIATE = "intermediate"
-STAGE_EXPORT = "export"
-
-WORKERS = 2            # concurrent focus-page requests (keep the load low)
-REQUEST_DELAY = 1.0    # seconds to sleep before each request (politeness)
-REQUEST_TIMEOUT = 90
-MAX_RETRIES = 2
+# Focus URL constants and fetching live in core.focus (shared with rulebox).
+FOCUS_HOST = focus.FOCUS_HOST
+FOCUS_INTERMEDIATE = focus.FOCUS_INTERMEDIATE
+FOCUS_EXPORT = focus.FOCUS_EXPORT
+STAGE_INTERMEDIATE = focus.STAGE_INTERMEDIATE
+STAGE_EXPORT = focus.STAGE_EXPORT
 
 # Platform-provided Twig variable that is only available when the column is
 # already connected; it is not an attribute and must never become a row.
@@ -65,11 +50,12 @@ MISSING_SOURCE = "Missing Source"
 
 _TEXT_TEMPLATE_RE = re.compile(r"text\s+template", re.IGNORECASE)
 _TEXTAREA_RE = re.compile(
-    r'<textarea[^>]*\bname="template"[^>]*>(.*?)</textarea>', re.DOTALL | re.IGNORECASE
-)
-_EXPORT_HREF_RE = re.compile(
-    r'href="/index/slimedit/site/(?P<site>\d+)/channel/(?P<chan>\d+)'
-    r'/ef/(?P<field>[^/"]+)/focus/export"[^>]*title="(?P<title>[^"]*)"'
+    r'<textarea\b'
+    r'(?:[^>"\']|"[^"]*"|\'[^\']*\')*'
+    r'\bname="template"'
+    r'(?:[^>"\']|"[^"]*"|\'[^\']*\')*'
+    r'>(.*?)</textarea\s*>',
+    re.DOTALL | re.IGNORECASE,
 )
 _COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -117,12 +103,13 @@ def collect_targets(
     export_attrs: list[str] = []
 
     for row in rows:
-        if len(row) < 5:
-            continue
-        inter_rule = row[1] if len(row) > 1 else ""
-        inter_attr = (row[2] or "").strip()
-        export_rule = row[3] if len(row) > 3 else ""
-        export_attr = (row[4] or "").strip()
+        inter_rule = _cell(row, 1)
+        inter_attr = _cell(row, 2)
+        # 4-column rows have no export columns: [Import, Rule, Intermediate,
+        # Data Source]. Export cells only exist on 6-column rows.
+        has_export = len(row) >= 5
+        export_rule = _cell(row, 3) if has_export else ""
+        export_attr = _cell(row, 4) if has_export else ""
 
         if inter_attr and _TEXT_TEMPLATE_RE.search(inter_rule or ""):
             if inter_attr not in inter_attrs:
@@ -158,8 +145,8 @@ def has_text_template(rows: list[list[str]] | None) -> bool:
     if not rows:
         return False
     for row in rows:
-        if _TEXT_TEMPLATE_RE.search(_cell(row, 1)) or _TEXT_TEMPLATE_RE.search(
-            _cell(row, 3)
+        if _TEXT_TEMPLATE_RE.search(_cell(row, 1)) or (
+            len(row) >= 5 and _TEXT_TEMPLATE_RE.search(_cell(row, 3))
         ):
             return True
     return False
@@ -167,12 +154,7 @@ def has_text_template(rows: list[list[str]] | None) -> bool:
 
 def _export_field_ids(html_text: str) -> dict[str, str]:
     """Map export attribute name -> field id, from the overview HTML."""
-    mapping: dict[str, str] = {}
-    for m in _EXPORT_HREF_RE.finditer(html_text):
-        name = htmllib.unescape(m.group("title")).strip()
-        if name and name not in mapping:
-            mapping[name] = m.group("field")
-    return mapping
+    return focus.export_field_ids(html_text)
 
 
 # ---------------------------------------------------------------------------
@@ -223,112 +205,39 @@ def extract_refs(templates: Iterable[str]) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
-class _SessionFactory:
-    """One requests.Session per thread; sessions are not thread-safe."""
-
-    def __init__(self, auth_file: Path) -> None:
-        if not auth_file.exists():
-            raise TwigError(f"{auth_file} not found. Log in first.")
-        state = json.loads(auth_file.read_text(encoding="utf-8"))
-        self._cookies = [
-            (c["name"], c["value"], c.get("domain", ""), c.get("path", "/"))
-            for c in state.get("cookies", [])
-        ]
-        self._headers = {
-            "User-Agent": state.get("user_agent")
-            or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Referer": "https://platform.productsup.com/",
-        }
-        self._local = threading.local()
-
-    def get(self) -> requests.Session:
-        session = getattr(self._local, "session", None)
-        if session is None:
-            session = requests.Session()
-            for name, value, domain, path in self._cookies:
-                session.cookies.set(name, value, domain=domain, path=path)
-            session.headers.update(self._headers)
-            self._local.session = session
-        return session
-
-
-def _fetch_one(
-    factory: _SessionFactory,
-    target: TwigTarget,
-    site_id: str,
-    channel_id: str,
-) -> tuple[TwigTarget, list[str], str | None]:
-    """Fetch one focus page. Returns (target, templates, error)."""
-    if target.stage == STAGE_INTERMEDIATE:
-        url = FOCUS_INTERMEDIATE.format(
-            site=site_id, chan=channel_id, attr=target.url_id
-        )
-    else:
-        url = FOCUS_EXPORT.format(site=site_id, chan=channel_id, field=target.url_id)
-
-    last_error: str | None = None
-    for attempt in range(MAX_RETRIES + 1):
-        if attempt:
-            time.sleep(REQUEST_DELAY * (2 ** attempt))
-        time.sleep(REQUEST_DELAY)
-        try:
-            resp = factory.get().get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
-        except requests.RequestException as exc:
-            last_error = f"{type(exc).__name__}: {exc}"
-            continue
-
-        if "auth.productsup.com" in resp.url:
-            return target, [], "session expired (login redirect)"
-        if resp.status_code != 200:
-            last_error = f"HTTP {resp.status_code}"
-            continue
-
-        # A focus URL that the app does not recognise redirects to the
-        # overview page; that response contains no applied rule box.
-        if "/focus/" not in resp.url:
-            last_error = "focus route not resolved (redirected to overview)"
-            continue
-
-        templates = extract_templates(resp.text)
-        if not templates:
-            # The rule exists but carries no Twig code (or was emptied).
-            # This is a normal state, not a failure.
-            return target, [], None
-        return target, templates, None
-
-    return target, [], last_error or "unknown error"
-
-
 def fetch_all(
     targets: list[TwigTarget],
     site_id: str,
     channel_id: str,
     auth_file: Path,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> dict[tuple[str, str], list[str]]:
     """Fetch every target with a small thread pool; failures are skipped."""
     if not targets:
         return {}
 
-    factory = _SessionFactory(auth_file)
-    found: dict[tuple[str, str], list[str]] = {}
-    workers = max(1, min(WORKERS, len(targets)))
+    focus_targets = [
+        focus.FocusTarget(t.stage, t.attr, t.url_id) for t in targets
+    ]
+    try:
+        pages = focus.fetch_pages(
+            focus_targets,
+            site_id,
+            channel_id,
+            auth_file,
+            cancel_event=cancel_event,
+        )
+    except focus.FocusError as exc:
+        raise TwigError(str(exc)) from exc
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(_fetch_one, factory, t, site_id, channel_id) for t in targets
-        ]
-        for future in futures:
-            try:
-                target, templates, error = future.result()
-            except Exception as exc:  # noqa: BLE001
-                print(f"[WARN] twig fetch crashed: {type(exc).__name__}: {exc}")
-                continue
-            if error:
-                print(f"[WARN] twig {target.stage}/{target.attr}: {error}")
-            else:
-                found[target.key] = templates
+    found: dict[tuple[str, str], list[str]] = {}
+    for page in pages:
+        if page.error:
+            print(f"[WARN] twig {page.target.stage}/{page.target.attr}: {page.error}")
+            continue
+        templates = extract_templates(page.html or "")
+        found[(page.target.stage, page.target.attr)] = templates
     return found
 
 
@@ -402,8 +311,10 @@ def _build_indexes(rows: list[list[str]]):
     for row in rows:
         imp = _cell(row, 0)
         inter = _cell(row, 2)
-        exp = _cell(row, 4)
-        src = _cell(row, 5)
+        has_export = len(row) >= 5
+        exp = _cell(row, 4) if has_export else ""
+        # 4-column layout: [Import, Rule, Intermediate, Data Source].
+        src = _cell(row, 5) if has_export else _cell(row, 3)
 
         if imp and imp != PLACEHOLDER:
             import_set.add(imp)
@@ -459,9 +370,13 @@ def augment_rows(
             if not base:
                 continue
             rule_text = base[0][1] if len(base[0]) > 1 else ""
-            pairs = sorted(
-                {(_cell(r, 3), _cell(r, 4)) for r in base if _cell(r, 4)}
-            ) or [("", "")]
+            has_export_rows = any(len(r) >= 5 for r in base)
+            if has_export_rows:
+                pairs = sorted(
+                    {(_cell(r, 3), _cell(r, 4)) for r in base if _cell(r, 4)}
+                ) or [("", "")]
+            else:
+                pairs = [("", "")]
 
             generated: list[list[str]] = []
             for ref in sorted(refs):
@@ -471,9 +386,12 @@ def augment_rows(
                     continue
                 source = source_of.get(ref) or MISSING_SOURCE
                 for export_rule, export_attr in pairs:
-                    generated.append(
-                        [ref, rule_text, attr, export_rule, export_attr, source]
-                    )
+                    if has_export_rows:
+                        generated.append(
+                            [ref, rule_text, attr, export_rule, export_attr, source]
+                        )
+                    else:
+                        generated.append([ref, rule_text, attr, source])
                 existing.add((ref, attr))
             if generated:
                 pending_inter[attr] = generated
@@ -583,7 +501,7 @@ def apply_one(
         # The export field-id map needs the raw HTML, but only export-stage
         # templates require it; avoid a 3 MB read when nothing needs it.
         needs_export = any(
-            _TEXT_TEMPLATE_RE.search(_cell(r, 3)) for r in rows
+            len(r) >= 5 and _TEXT_TEMPLATE_RE.search(_cell(r, 3)) for r in rows
         )
         html_text = _read_html(result.html_path) if needs_export else ""
 
@@ -603,6 +521,7 @@ def apply_one(
                 result.selection.site_id,
                 result.selection.channel_id,
                 auth_file,
+                cancel_event=cancel_event,
             )
             if fetched:
                 templates.update(fetched)

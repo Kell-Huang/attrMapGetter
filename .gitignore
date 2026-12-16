@@ -1,6 +1,9 @@
 # Credentials
 config/credentials.json
+config/saved_login.json
 pu_auth.json
+.env
+.env.*
 
 # Output
 output/
@@ -16,6 +19,7 @@ env/
 
 # WorkBuddy
 .workbuddy/
+*.miora
 
 # IDE & OS
 .vscode/

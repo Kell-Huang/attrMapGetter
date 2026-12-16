@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
-from . import fetcher, parser, reporter, twig
-from .models import ChannelResult, PipelineOptions, Selection
+from . import fetcher, parser, reporter, rulebox, twig
+from .models import DEFAULT_AUTH_FILE, ChannelResult, PipelineOptions, Selection
+from .settings import section
 
 STAGE_FETCHING = "fetching"
 STAGE_PARSING = "parsing"
@@ -75,6 +77,11 @@ def run(
     # parsing stage so the set of stage names the UI knows stays unchanged.
     if opts.twig_enabled:
         _run_twig(selections, results_by_cid, opts, cancel_event)
+
+    # -- rulebox details -------------------------------------------------
+    # Additive sheet in the channel report; also inside the parsing stage.
+    if opts.rulebox_stages:
+        _run_rulebox(selections, results_by_cid, opts, cancel_event)
 
     # -- write -----------------------------------------------------------
     if on_stage:
@@ -205,7 +212,7 @@ def _run_twig(
     Purely additive: a channel that fails here keeps the rows produced by
     the parser, so report generation is unaffected.
     """
-    auth_file = Path("pu_auth.json")
+    auth_file = DEFAULT_AUTH_FILE
     for sel in selections:
         if _is_cancelled(cancel_event):
             return
@@ -213,6 +220,58 @@ def _run_twig(
         if res.error is not None or not res.rows:
             continue
         twig.apply_one(res, opts, auth_file, cancel_event)
+
+
+def _run_rulebox(
+    selections: list[Selection],
+    results_by_cid: dict[str, ChannelResult],
+    opts: PipelineOptions,
+    cancel_event: threading.Event | None,
+) -> None:
+    """
+    Retrieve applied rulebox details for each successful channel.
+
+    Channels run concurrently, but the actual HTTP concurrency and pacing are
+    capped process-wide by core.focus (session pool + request gate), so this
+    fills idle slots between channels without raising the overall request
+    rate. Additive: failures are logged inside rulebox.apply_one and the
+    channel report is still written without the extra sheet.
+    """
+    auth_file = DEFAULT_AUTH_FILE
+    runnable: list[ChannelResult] = []
+    for sel in selections:
+        if _is_cancelled(cancel_event):
+            return
+        res = results_by_cid[sel.channel_id]
+        if res.error is not None or not res.rows:
+            continue
+        runnable.append(res)
+    if not runnable:
+        return
+
+    configured = int(section("http").get("rulebox_channel_workers", 4))
+    worker_count = max(1, min(configured, len(runnable)))
+    if worker_count == 1:
+        for res in runnable:
+            if _is_cancelled(cancel_event):
+                return
+            rulebox.apply_one(res, opts, auth_file, cancel_event)
+        return
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [
+            pool.submit(rulebox.apply_one, res, opts, auth_file, cancel_event)
+            for res in runnable
+        ]
+        for fut, res in zip(futures, runnable):
+            try:
+                fut.result()
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[WARN] rulebox enrichment skipped for "
+                    f"{res.selection.channel_name}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
 
 
 def _is_cancelled(cancel_event: threading.Event | None) -> bool:

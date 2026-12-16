@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -10,7 +11,11 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from attInvestigator import ColumnFilterBuilder
 
+from . import rulebox
 from .models import ChannelResult
+from .settings import section
+
+_report = section("report")
 
 HEADER_6 = [
     "Import",
@@ -35,7 +40,7 @@ ROW_HEIGHT_TITLE = 22
 
 FILENAME_MAX_LEN = 200
 SHEET_NAME_MAX_LEN = 31
-TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
+TIMESTAMP_FORMAT = str(_report["timestamp_format"])
 
 TITLE_FILL = PatternFill(start_color="1D1D1F", end_color="1D1D1F", fill_type="solid")
 GREEN_FILL = PatternFill(start_color="92D050", end_color="92D050", fill_type="solid")
@@ -72,7 +77,39 @@ DATA_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=False)
 _INVALID_FILENAME_CHARS = str.maketrans({c: "_" for c in r':\/?*[]<>|"'})
 _INVALID_SHEET_CHARS = str.maketrans({c: "_" for c in r":\/?*[]"})
 
-ERRORS_FILENAME = "_errors.xlsx"
+ERRORS_FILENAME = str(_report["errors_filename"])
+
+# Rulebox sheet -------------------------------------------------------------
+
+RULEBOX_SHEET_NAME = str(_report["rulebox_sheet_name"])
+RULEBOX_HEADERS = [
+    "Row",
+    "Stage",
+    "Attribute",
+    "Order",
+    "Rulebox",
+    "Description",
+    "Parameters",
+    "Status",
+    "Segments",
+    "Schedule",
+    "Tags",
+    "Groups",
+    "Box ID",
+    "PID",
+]
+_RULEBOX_WIDTHS = [7, 12, 26, 6, 32, 52, 64, 8, 14, 24, 32, 10, 9, 13]
+_RULEBOX_WRAP_COLS = frozenset({5, 6, 7})  # Rulebox, Description, Parameters
+_RULEBOX_TEXT_ALIGN = Alignment(horizontal="left", vertical="top", wrap_text=True)
+_RULEBOX_HEADER_FILL = PatternFill(
+    start_color="1F4E78", end_color="1F4E78", fill_type="solid"
+)
+_STAGE_LABELS = {"export": "Export", "intermediate": "Intermediate"}
+
+# Excel hard limits: cell text max 32767 chars; control chars are illegal.
+_EXCEL_CELL_MAX = 32767
+_CLIP_MARKER_RESERVE = 60
+_ILLEGAL_XLSX_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 class ReportError(Exception):
@@ -209,10 +246,178 @@ def _write_single_channel(out_path: Path, result: ChannelResult) -> None:
         except Exception as e:
             print(f"[WARN] Failed to generate cleanup sheets: {e}")
 
+    ruleboxes = getattr(result, "ruleboxes", None)
+    if ruleboxes:
+        try:
+            _write_ruleboxes_sheet(wb, result, ruleboxes)
+        except Exception as e:  # noqa: BLE001
+            print(f"[WARN] Failed to generate rulebox sheet: {e}")
+
     try:
         wb.save(out_path)
     except OSError as exc:
         raise ReportError(f"cannot write {out_path}: {exc}") from exc
+
+
+_TITLE_SMALL_WORDS = frozenset(
+    {
+        "a", "an", "and", "as", "at", "but", "by", "for", "if", "in",
+        "into", "of", "on", "or", "the", "to", "via", "vs", "with",
+    }
+)
+
+
+def _title_case(text: str) -> str:
+    """Fallback Title Case for old caches without display_title."""
+    tokens: list[str] = []
+    for wi, word in enumerate(str(text or "").strip().split()):
+        parts: list[str] = []
+        for pi, part in enumerate(word.split("/")):
+            if not part:
+                parts.append(part)
+                continue
+            core = part.strip("()[]")
+            if (pi > 0 or wi > 0) and core.lower() in _TITLE_SMALL_WORDS:
+                parts.append(part.lower())
+            else:
+                parts.append(part[0].upper() + part[1:])
+        tokens.append("/".join(parts))
+    return " ".join(tokens)
+
+
+def _rulebox_title(box) -> str:
+    display = str(getattr(box, "display_title", "") or "").strip()
+    if display:
+        return display
+    return _title_case(str(getattr(box, "title", "") or ""))
+
+
+def _format_rulebox_params(box) -> str:
+    """Render parameters like the frontend card: one `Label: value` per line."""
+    lines: list[str] = []
+    for param in getattr(box, "params", ()) or ():
+        label = str(getattr(param, "label", "") or "").strip()
+        name = str(getattr(param, "name", "") or "").strip()
+        key = label or name or "param"
+        raw_value = str(getattr(param, "value", "") or "")
+        value = raw_value.replace("\r\n", "\n").replace("\r", "\n")
+        if not value.strip():
+            lines.append(f"{key}: (empty)")
+        elif "\n" in value:
+            lines.append(f"{key}:\n{value.strip(chr(10))}")
+        else:
+            lines.append(f"{key}: {value}")
+    return "\n".join(lines)
+
+
+def _estimate_lines(text: str, width: int) -> int:
+    if not text:
+        return 1
+    width = max(1, width)
+    return sum(
+        max(1, -(-len(line) // width)) for line in str(text).split("\n")
+    )
+
+
+def _write_ruleboxes_sheet(wb: Workbook, result: ChannelResult, ruleboxes) -> None:
+    """Append a Ruleboxes sheet: one row per applied rulebox card."""
+    title = _unique_sheet_name(wb, RULEBOX_SHEET_NAME)
+    sheet = wb.create_sheet(title)
+    sheet.freeze_panes = "A2"
+
+    for col, text in enumerate(RULEBOX_HEADERS, start=1):
+        cell = sheet.cell(row=1, column=col, value=text)
+        cell.font = HEADER_WHITE_FONT
+        cell.fill = _RULEBOX_HEADER_FILL
+        cell.alignment = HEADER_ALIGN
+        cell.border = CELL_BORDER
+    sheet.row_dimensions[1].height = ROW_HEIGHT_HEADER
+
+    for i, width in enumerate(_RULEBOX_WIDTHS, start=1):
+        sheet.column_dimensions[get_column_letter(i)].width = width
+
+    positions = rulebox.row_position_map(result.rows)
+    row = 2
+    for box in ruleboxes:
+        stage = str(getattr(box, "stage", "") or "")
+        attr = str(getattr(box, "attribute", "") or "")
+        pos = positions.get((stage, attr.lower()))
+        # Main sheet: row 1 title, row 2 header, data starts at row 3.
+        row_ref = pos + 3 if pos is not None else ""
+        title_text = _rulebox_title(box)
+        description = str(getattr(box, "description", "") or "")
+        params_text = _format_rulebox_params(box)
+        values = [
+            row_ref,
+            _STAGE_LABELS.get(stage, stage),
+            attr,
+            getattr(box, "order", ""),
+            title_text,
+            description,
+            params_text,
+            "Paused" if getattr(box, "paused", False) else "Active",
+            ", ".join(getattr(box, "segments", ()) or ()) or "All",
+            getattr(box, "schedule", ""),
+            ", ".join(getattr(box, "tags", ()) or ()),
+            ", ".join(getattr(box, "groups", ()) or ()),
+            getattr(box, "box_id", ""),
+            getattr(box, "pid", ""),
+        ]
+        _write_rulebox_row(sheet, row, values)
+        wrapped = max(
+            _estimate_lines(title_text, 30),
+            _estimate_lines(description, 50),
+            _estimate_lines(params_text, 62),
+        )
+        sheet.row_dimensions[row].height = min(
+            409, max(ROW_HEIGHT_DATA, 14.5 * wrapped + 4)
+        )
+        row += 1
+
+    if row > 2:
+        sheet.auto_filter.ref = (
+            f"A1:{get_column_letter(len(RULEBOX_HEADERS))}{row - 1}"
+        )
+
+
+def _write_rulebox_row(sheet: Worksheet, row: int, values: list) -> None:
+    for col, value in enumerate(values, start=1):
+        cell = sheet.cell(row=row, column=col, value=_excel_safe(value))
+        if isinstance(cell.value, str) and cell.value.startswith("="):
+            # Keep text values as text, never as formulas.
+            cell.data_type = "s"
+        cell.font = DATA_FONT
+        if col in _RULEBOX_WRAP_COLS:
+            cell.alignment = _RULEBOX_TEXT_ALIGN
+        else:
+            cell.alignment = DATA_ALIGN
+        cell.border = CELL_BORDER
+
+
+def _excel_safe(value) -> object:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return value
+    text = _ILLEGAL_XLSX_CHARS_RE.sub("", value)
+    if len(text) > _EXCEL_CELL_MAX:
+        keep = _EXCEL_CELL_MAX - _CLIP_MARKER_RESERVE
+        omitted = len(text) - keep
+        text = text[:keep] + f"… [truncated {omitted} chars]"
+    return text
+
+
+def _unique_sheet_name(wb: Workbook, base: str) -> str:
+    existing = {name.lower() for name in wb.sheetnames}
+    if base.lower() not in existing:
+        return base
+    index = 2
+    while True:
+        suffix = f"_{index}"
+        candidate = base[: SHEET_NAME_MAX_LEN - len(suffix)] + suffix
+        if candidate.lower() not in existing:
+            return candidate
+        index += 1
 
 
 def _write_channel_block(sheet: Worksheet, row: int, result: ChannelResult) -> int:

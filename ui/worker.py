@@ -65,9 +65,9 @@ class PipelineWorker(QThread):
         """
         Request cooperative cancellation.
 
-        The pipeline checks this flag between channels and stages. A
-        Playwright navigation already in flight is not aborted; the
-        worker will stop before the next channel starts.
+        The pipeline checks this flag between channels and stages. An HTTP
+        request already in flight is not aborted; the worker will stop
+        before the next channel starts.
         """
         self._cancel_event.set()
 
@@ -107,6 +107,8 @@ class PipelineWorker(QThread):
         self.result_ready.emit(res)
 
 
-def default_options(out_dir: Path | str = "output") -> PipelineOptions:
+def default_options(out_dir: Path | str | None = None) -> PipelineOptions:
     """Build a PipelineOptions with sane GUI defaults."""
+    if out_dir is None:
+        return PipelineOptions()
     return PipelineOptions(out_dir=Path(out_dir))

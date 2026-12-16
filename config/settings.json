@@ -1,0 +1,58 @@
+{
+  "hosts": {
+    "api_base_url": "https://platform.productsup.com",
+    "dataflow_base_url": "https://dataflow.productsup.com",
+    "auth_host": "auth.productsup.com",
+    "cookie_domain_suffix": "productsup.com",
+    "referer": "https://platform.productsup.com/"
+  },
+  "endpoints": {
+    "api_projects": "/platform/v2/projects",
+    "api_sites": "/platform/v2/projects/{project_id}/sites",
+    "api_channels": "/platform/v2/sites/{site_id}/channels",
+    "overview": "/index/overview/site/{site_id}/channel/{channel_id}",
+    "focus_intermediate": "/index/slimedit/site/{site}/channel/{chan}/if/{attr}/focus/intermediate",
+    "focus_export": "/index/slimedit/site/{site}/channel/{chan}/ef/{field}/focus/export",
+    "login_default_url": "https://dataflow.productsup.com/index/overview/site/1185317/channel/821244"
+  },
+  "http": {
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "request_timeout": 90,
+    "overview_workers": 3,
+    "overview_request_delay": 1.0,
+    "focus_workers": 6,
+    "focus_min_interval": 0.25,
+    "focus_max_retries": 2,
+    "rulebox_channel_workers": 4,
+    "api_timeout": [5, 30],
+    "retry": {
+      "retries": 2,
+      "backoff": 1.0,
+      "max_retry_delay": 15.0,
+      "statuses": [408, 425, 429, 500, 502, 503, 504]
+    },
+    "pipeline": {
+      "max_retries": 1,
+      "retry_wait": 2.0
+    }
+  },
+  "paths": {
+    "credentials_file": "config/credentials.json",
+    "auth_file": "pu_auth.json",
+    "saved_login_file": "config/saved_login.json",
+    "out_dir": "output",
+    "login_debug_file": "output/_login_debug.html",
+    "style_file": "style.qss"
+  },
+  "login": {
+    "max_steps": 16
+  },
+  "validation": {
+    "page_markers": ["source-columns", "intermediate-columns"]
+  },
+  "report": {
+    "errors_filename": "_errors.xlsx",
+    "rulebox_sheet_name": "Ruleboxes",
+    "timestamp_format": "%Y%m%d_%H%M%S"
+  }
+}

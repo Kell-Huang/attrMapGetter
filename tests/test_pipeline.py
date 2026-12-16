@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from core import fetcher, parser, pipeline, reporter
+from core.models import ChannelResult, PipelineOptions
+from tests import make_selection, write_text
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="amg_pipeline_"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def test_empty_selections_reports_done(self) -> None:
+        stages: list[str] = []
+        results, paths = pipeline.run(
+            [],
+            PipelineOptions(out_dir=self.tmp),
+            on_stage=stages.append,
+        )
+        self.assertEqual(results, [])
+        self.assertEqual(paths, [])
+        self.assertEqual(stages, [pipeline.STAGE_DONE])
+
+    def test_success_flow_parallel_rulebox_and_report_order(self) -> None:
+        selections = [
+            make_selection("1", channel_name="C1"),
+            make_selection("2", channel_name="C2"),
+        ]
+        opts = PipelineOptions(
+            out_dir=self.tmp,
+            twig_enabled=False,
+            rulebox_stages=("export",),
+        )
+
+        def fake_fetch(sels, options, **kwargs):
+            out = {}
+            for sel in sels:
+                path = write_text(
+                    options.html_dir / f"slimedit_{sel.channel_id}.txt", "html"
+                )
+                out[sel.channel_id] = path
+            return out
+
+        rulebox_calls: list[str] = []
+
+        def fake_rulebox(result, options, auth_file, cancel_event=None):
+            rulebox_calls.append(result.selection.channel_id)
+
+        paths_out = [self.tmp / "report.xlsx"]
+        with mock.patch.object(fetcher, "fetch_many", side_effect=fake_fetch):
+            with mock.patch.object(
+                parser,
+                "parse_html",
+                return_value=([["Imp", "Rule", "Inter", "Main Source"]], False),
+            ):
+                with mock.patch.object(
+                    pipeline.rulebox, "apply_one", side_effect=fake_rulebox
+                ):
+                    with mock.patch.object(
+                        reporter, "write_reports", return_value=paths_out
+                    ) as write:
+                        results, paths = pipeline.run(selections, opts)
+
+        self.assertEqual([r.selection.channel_id for r in results], ["1", "2"])
+        self.assertTrue(all(r.succeeded for r in results))
+        self.assertEqual(sorted(rulebox_calls), ["1", "2"])
+        self.assertEqual(write.call_count, 1)
+        written_results = write.call_args.args[0]
+        self.assertEqual(
+            [r.selection.channel_id for r in written_results], ["1", "2"]
+        )
+        self.assertEqual(write.call_args.args[1], opts.report_dir)
+        self.assertEqual(paths, paths_out)
+
+    def test_parse_failure_keeps_other_channels_and_skips_rulebox(self) -> None:
+        selections = [make_selection("1"), make_selection("2")]
+        opts = PipelineOptions(
+            out_dir=self.tmp,
+            twig_enabled=False,
+            rulebox_stages=("export",),
+        )
+
+        def fake_fetch(sels, options, **kwargs):
+            return {
+                sel.channel_id: write_text(
+                    options.html_dir / f"slimedit_{sel.channel_id}.txt", "html"
+                )
+                for sel in sels
+            }
+
+        def fake_parse(path: Path):
+            if "slimedit_2" in str(path):
+                raise parser.ParseError("bad page")
+            return [["Imp", "Rule", "Inter", "Main Source"]], False
+
+        seen: list[ChannelResult] = []
+        with mock.patch.object(fetcher, "fetch_many", side_effect=fake_fetch):
+            with mock.patch.object(parser, "parse_html", side_effect=fake_parse):
+                with mock.patch.object(
+                    pipeline.rulebox, "apply_one"
+                ) as rulebox_apply:
+                    with mock.patch.object(
+                        reporter, "write_reports", return_value=[]
+                    ):
+                        results, _ = pipeline.run(
+                            selections, opts, on_result=seen.append
+                        )
+
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(results[0].succeeded)
+        self.assertFalse(results[1].succeeded)
+        self.assertIn("parse failed: bad page", results[1].error)
+        self.assertEqual(rulebox_apply.call_count, 1)
+        self.assertEqual(
+            rulebox_apply.call_args.args[0].selection.channel_id, "1"
+        )
+
+    def test_fetch_setup_failure_raises_pipeline_error(self) -> None:
+        opts = PipelineOptions(out_dir=self.tmp)
+        with mock.patch.object(
+            fetcher, "fetch_many", side_effect=fetcher.FetchError("missing auth")
+        ):
+            with self.assertRaises(pipeline.PipelineError) as ctx:
+                pipeline.run([make_selection("1")], opts)
+        self.assertIn("fetch setup failed", str(ctx.exception))
+
+    def test_report_error_raises_pipeline_error(self) -> None:
+        opts = PipelineOptions(out_dir=self.tmp, twig_enabled=False)
+        selections = [make_selection("1")]
+
+        def fake_fetch(sels, options, **kwargs):
+            return {
+                sel.channel_id: write_text(
+                    options.html_dir / f"slimedit_{sel.channel_id}.txt", "html"
+                )
+                for sel in sels
+            }
+
+        with mock.patch.object(fetcher, "fetch_many", side_effect=fake_fetch):
+            with mock.patch.object(
+                parser,
+                "parse_html",
+                return_value=([["Imp", "Rule", "Inter", "Main Source"]], False),
+            ):
+                with mock.patch.object(
+                    reporter,
+                    "write_reports",
+                    side_effect=reporter.ReportError("disk full"),
+                ):
+                    with self.assertRaises(pipeline.PipelineError) as ctx:
+                        pipeline.run(selections, opts)
+        self.assertIn("report write failed", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

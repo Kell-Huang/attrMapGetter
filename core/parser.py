@@ -4,12 +4,11 @@ from pathlib import Path
 
 from attInvestigator import AttrInvestigator
 
+from .settings import section
+
 # Markers required by AttrInvestigator.PageSplitter to succeed.
 # export-columns is optional and controls has_export.
-_REQUIRED_MARKERS = (
-    "source-columns",
-    "intermediate-columns",
-)
+_REQUIRED_MARKERS = tuple(section("validation")["page_markers"])
 
 
 class ParseError(Exception):

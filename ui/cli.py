@@ -209,7 +209,7 @@ def run(opts: PipelineOptions | None = None) -> int:
         2  partial success (some channels failed)
         3  total failure (no channel succeeded)
     """
-    opts = opts or PipelineOptions(out_dir=Path("output"))
+    opts = opts or PipelineOptions()
 
     # -- credentials ----------------------------------------------------
     try:
@@ -223,6 +223,14 @@ def run(opts: PipelineOptions | None = None) -> int:
 
     print(f"[INFO] API base URL:      {base_url}")
     print(f"[INFO] Dataflow base URL: {dataflow_base_url}")
+    if opts.rulebox_stages:
+        stages_text = " + ".join(opts.rulebox_stages)
+        attrs_text = (
+            f", attrs: {', '.join(opts.rulebox_attrs)}"
+            if opts.rulebox_attrs
+            else ""
+        )
+        print(f"[INFO] Rulebox details:  {stages_text}{attrs_text}")
 
     try:
         client = pu_api.PuApiClient(creds["token"], base_url)

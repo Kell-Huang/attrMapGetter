@@ -4,7 +4,11 @@ Batch-fetch and parse Productsup dataflow attributes into one Excel
 workbook per channel.
 
 Pipeline: **select project/site/channel → fetch iframe HTML → parse
-attributes (plus Twig references) → write per-channel reports**.
+attributes (plus Twig references) → optionally fetch rulebox details →
+write per-channel reports**.
+
+All network access is plain `requests` (no browser automation or
+Playwright dependency).
 
 ---
 
@@ -14,25 +18,34 @@ attributes (plus Twig references) → write per-channel reports**.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│ UI LAYER (the only place allowed to print / input / touch Qt) │
-│ │
-│ ui/gui.py PySide6 main window │
-│ │ - QTreeWidget (project → site → channel) │
-│ │ - tri-state cascade, lazy loading, search │
-│ │ - Options card (refresh / headless / settle / out) │
-│ │ - Log card, progress bar, status │
-│ │ │
-│ │ PipelineWorker(QThread) │
-│ │ - runs core.pipeline.run off the GUI thread │
-│ │ - emits: stage_changed / progress / result_ready / │
-│ │ succeeded / failed │
-│ │ │
-│ ui/cli.py Terminal menu │
-│ │ - lists projects/sites/channels │
-│ │ - accepts 1,3,5 / 1-4 / all / empty │
-│ │ - calls core.pipeline.run synchronously │
-│ │ │
-│ ui/worker.py QThread wrapper (single-use) │
+│ UI LAYER (the only place allowed to print / input / touch Qt)        │
+│                                                                      │
+│ ui/gui.py                         PySide6 main window                │
+│   - QTreeWidget (project → site → channel)                           │
+│   - tri-state cascade, lazy loading, search                          │
+│   - Login button (email+password → authenticator OTP, pure requests) │
+│   - "Remember password" option (Windows DPAPI-encrypted local file)  │
+│   - Options card (refresh / "Fetch rulebox details" master toggle    │
+│     + optional intermediate stage + rulebox attrs / out dir)         │
+│   - Log card, progress bar, status                                   │
+│                                                                      │
+│   LoginWorker(QThread) / LoginDialog                                 │
+│   - drives core.login.LoginFlow off the GUI thread                   │
+│   - saves/clears core.secret_store encrypted credentials             │
+│   - shows "Login successful" dialog when cookies are saved           │
+│                                                                      │
+│   PipelineWorker(QThread)                                            │
+│   - runs core.pipeline.run off the GUI thread                        │
+│   - emits: stage_changed / progress / result_ready /                 │
+│            succeeded / failed                                        │
+│                                                                      │
+│ ui/cli.py                         Terminal menu                      │
+│   - lists projects/sites/channels                                    │
+│   - accepts 1,3,5 / 1-4 / all / empty                                │
+│   - calls core.pipeline.run synchronously                            │
+│   - warns when intermediate-stage ruleboxes are enabled              │
+│                                                                      │
+│ ui/worker.py                      QThread wrapper (single-use)       │
 └───────────────────────────────┬──────────────────────────────────────┘
 │ callbacks:
 │ on_stage(str)
@@ -40,54 +53,84 @@ attributes (plus Twig references) → write per-channel reports**.
 │ on_result(ChannelResult)
 ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ CORE │
-│ │
-│ core/pipeline.py orchestrator │
-│ ├─ calls fetcher.fetch_many() │
-│ ├─ calls parser.parse_html() (per channel) │
-│ ├─ calls twig.apply_one() (per channel) │
-│ └─ calls reporter.write_reports() │
-│ │
-│ core/fetcher.py Playwright │
-│ - launches one msedge per worker thread (3 concurrent) │
-│ - waits for source/intermediate/export markers │
-│ - dumps iframe HTML to output/html/slimedit_{cid}.txt │
-│ - honours cancel_event between channels and retries │
-│ │
-│ core/parser.py thin wrapper around attInvestigator │
-│ - bypasses AttrInvestigator.get_cur_dir() input() │
-│ - returns (rows, has_export) │
-│ │
-│ core/twig.py Text Template references │
-│ - fetches intermediate / export focus pages │
-│ - appends rows for Twig-referenced attributes │
-│ │
-│ core/reporter.py openpyxl │
-│ - one .xlsx per successful channel │
-│ - _errors.xlsx when any channel failed │
-│ │
-│ core/api.py Productsup REST │
-│ - GET /platform/v2/projects │
-│ - GET /platform/v2/projects/{pid}/sites │
-│ - GET /platform/v2/sites/{sid}/channels │
-│ - 401/403 → PuAuthError, others → PuHttpError │
-│ │
-│ core/credentials.py load config/credentials.json │
-│ core/session.py headed Edge login │
-│ - saves storage_state to pu_auth.json │
-│ core/models.py dataclasses + constants │
+│ CORE                                                                 │
+│                                                                      │
+│ core/pipeline.py                  orchestrator                       │
+│   ├─ calls fetcher.fetch_many()    (overview HTML)                   │
+│   ├─ calls parser.parse_html()     (per channel)                     │
+│   ├─ calls twig.apply_one()        (per channel, Text Template refs) │
+│   ├─ calls rulebox.apply_one()     (channels concurrently, optional) │
+│   └─ calls reporter.write_reports()                                  │
+│                                                                      │
+│ core/fetcher.py                   requests + cookie session          │
+│   - fetches the dataflow overview page with pu_auth.json cookies     │
+│   - verifies source/intermediate/export markers                      │
+│   - caches HTML to output/html/slimedit_{cid}.txt                    │
+│   - retries transient failures; detects session expiry               │
+│   - honours cancel_event between channels and retries                │
+│                                                                      │
+│ core/focus.py                     shared focus-page fetcher          │
+│   - persistent Session pool keeps HTTP keep-alive connections warm   │
+│   - global RequestGate spaces request starts (min interval)          │
+│   - bounded worker pool; 429/503 honour Retry-After for all workers  │
+│   - retries transient network/HTTP failures with backoff             │
+│                                                                      │
+│ core/http_retry.py                shared retry helper                │
+│   - retries transport errors and 408/425/429/5xx with backoff        │
+│   - honours Retry-After and cancellation                             │
+│                                                                      │
+│ core/login.py                     Keycloak login state machine       │
+│   - parses login forms, submits email/password/OTP via requests      │
+│   - writes browser-style storage_state JSON to pu_auth.json           │
+│                                                                      │
+│ core/secret_store.py              Encrypted saved password           │
+│   - Windows DPAPI (user scope) encrypts email + password             │
+│   - stores only ciphertext in config/saved_login.json                │
+│                                                                      │
+│ core/settings.py                  Central config loader              │
+│   - reads config/settings.json (hosts, endpoints, http, paths, ...)  │
+│                                                                      │
+│ core/parser.py                    thin wrapper around attInvestigator│
+│   - bypasses AttrInvestigator.get_cur_dir() input()                  │
+│   - returns (rows, has_export)                                       │
+│                                                                      │
+│ core/twig.py                      Text Template references           │
+│   - fetches intermediate / export focus pages                        │
+│   - appends rows for Twig-referenced attributes                      │
+│                                                                      │
+│ core/rulebox.py                   Applied rulebox details            │
+│   - fetches focus/intermediate pages for attributes with ruleboxes   │
+│   - parses boxes, parameters, scheduling, tags, groups               │
+│   - caches results under output/cache/rulebox/                       │
+│   - merges shared intermediate cache safely across channels          │
+│                                                                      │
+│ core/reporter.py                  openpyxl                           │
+│   - one .xlsx per successful channel                                 │
+│   - adds a Ruleboxes sheet when rulebox details were fetched         │
+│   - _errors.xlsx when any channel failed                             │
+│                                                                      │
+│ core/api.py                       Productsup REST                    │
+│   - GET /platform/v2/projects                                        │
+│   - GET /platform/v2/projects/{pid}/sites                            │
+│   - GET /platform/v2/sites/{sid}/channels                            │
+│   - 401/403 → PuAuthError, others → PuHttpError, with retry          │
+│                                                                      │
+│ core/credentials.py               load config/credentials.json       │
+│ core/session.py                   auth-file / session helpers        │
+│ core/models.py                    dataclasses + defaults from config │
 └───────────────────────────────┬──────────────────────────────────────┘
-│ HTTP / filesystem / subprocess
+│ HTTPS / filesystem
 ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ EXTERNAL │
-│ │
-│ Productsup REST API platform.productsup.com │
-│ Productsup dataflow iframe dataflow.productsup.com │
-│ Microsoft Edge (Playwright) headless or headed │
-│ pu_auth.json storage_state from the GUI login flow │
-└──────────────────────────────────────────────────────────────────────
+│ EXTERNAL                                                             │
+│                                                                      │
+│ Productsup REST API               platform.productsup.com            │
+│ Productsup dataflow page          dataflow.productsup.com            │
+│ pu_auth.json                      cookies from the GUI Login button  │
+│                                   or login_demo.py                   │
+└──────────────────────────────────────────────────────────────────────┘
 ```
+
 ### Directory structure
 ```text
 attrMapGetter/
@@ -95,15 +138,21 @@ attrMapGetter/
 │
 ├── core/                     UI-agnostic functional layer
 │   ├── __init__.py
-│   ├── models.py             Dataclasses + shared constants
+│   ├── settings.py           Loads config/settings.json
+│   ├── models.py             Dataclasses + shared defaults
 │   ├── credentials.py        Reads config/credentials.json
 │   ├── api.py                Productsup REST client
-│   ├── session.py            Headed Edge login, writes pu_auth.json
-│   ├── fetcher.py            Playwright iframe fetcher
+│   ├── http_retry.py         Shared requests retry helper
+│   ├── login.py              Keycloak login state machine (requests)
+│   ├── secret_store.py       Windows DPAPI encrypted saved login
+│   ├── session.py            Auth-file helpers
+│   ├── focus.py              Shared focus-page fetcher
+│   ├── fetcher.py            requests overview HTML fetcher
 │   ├── parser.py             Thin wrapper around attInvestigator
 │   ├── twig.py               Text Template reference resolver
+│   ├── rulebox.py            Applied rulebox parser + cache
 │   ├── reporter.py           Excel report writer
-│   └── pipeline.py           fetch → parse → twig → report orchestration
+│   └── pipeline.py           fetch → parse → twig → rulebox → report
 │
 ├── ui/                       Interaction layer
 │   ├── __init__.py
@@ -119,20 +168,92 @@ attrMapGetter/
 │       └── tree.svg
 │
 ├── main.py                   Entry point
+├── login_demo.py             CLI login helper (writes pu_auth.json)
 ├── style.qss                 Unified stylesheet
+├── requirements.txt          requests / openpyxl / PySide6
+├── Pipfile / Pipfile.lock
+├── tests/                    Offline unittest suite (stdlib, no extra deps)
 │
 ├── config/
-│   └── credentials.json      API token + both hosts
-├── pu_auth.json              Created by the GUI login flow
+│   ├── settings.json         Hosts, endpoints, HTTP tuning, paths, report names
+│   ├── credentials.json      API token + optional host overrides
+│   └── saved_login.json      DPAPI-encrypted saved password (gitignored)
+├── pu_auth.json              Created by the GUI Login button / login_demo.py
 └── output/
     ├── html/
     │   └── slimedit_{channel_id}.txt          Per-channel HTML cache
     ├── cache/
-    │   └── twig/{channel_id}.json             Per-channel Twig cache
+    │   ├── twig/{channel_id}.json             Per-channel Twig cache
+    │   └── rulebox/
+    │       ├── export/{channel_id}.json       Export-stage rulebox cache
+    │       └── intermediate/site_{site_id}.json Intermediate-stage cache
     └── reports/
         ├── {project}/{name}__{timestamp}.xlsx One file per successful channel
         └── _errors.xlsx                       Only when some channels failed
 ```
+
+### Configuration
+
+All non-styling tunables live in `config/settings.json`, grouped by
+purpose: `hosts` (API / dataflow / auth hostnames), `endpoints` (URL
+path templates and default login URL), `http` (timeouts, worker counts,
+request pacing, retry policy), `paths` (auth, credentials, output,
+saved-login and style files), `login`, `validation` (required HTML
+markers: `source-columns` and `intermediate-columns`; an export section
+is detected when present) and `report` (file / sheet names and timestamp
+format). Relative paths in `paths` are resolved against the project root,
+not the process working directory, so the app can be launched from any
+directory. Set `ATTRMAPGETTER_CONFIG` to load an alternative settings
+file. Channels without an export section (4-column dataflows) are
+supported end-to-end.
+
+Focus-page throughput is tuned under `http`:
+- `focus_workers` — parallel workers fetching focus pages (default 6)
+- `focus_min_interval` — process-wide minimum seconds between request
+  starts (default 0.25), so more workers do not create a burst
+- `rulebox_channel_workers` — channels enriched with ruleboxes in
+  parallel (default 4); total HTTP concurrency still capped by the
+  shared session pool and request gate
+- `focus_max_retries` — retries per focus page; 429/503 responses honour
+  `Retry-After` and pause every worker for the cooldown
+- sessions are pooled and reused across channels, avoiding repeated
+  TLS/connection setup on each new worker or channel
+`config/credentials.json` can still override the API host and dataflow
+host per installation.
+
+### Usage
+
+- Login (GUI): click **Login**, enter email + password, then the
+  authenticator OTP. Keep **Remember password on this computer** checked
+  to store the password encrypted with Windows DPAPI in
+  `config/saved_login.json`; it is pre-filled on the next login. Uncheck
+  it on a successful login to delete the saved password.
+- Login (CLI, optional): `python login_demo.py` refreshes `pu_auth.json`.
+  Add `--save-password` to store the entered password with DPAPI (it can
+  then be reused with an empty password prompt), or
+  `python login_demo.py --forget-password` to delete it.
+- GUI: `python main.py`
+- CLI menu: `python main.py --ui cli`
+- Rulebox details:
+  - `python main.py --rulebox` — export-stage ruleboxes (adds a
+    `Ruleboxes` sheet to each channel report)
+  - `python main.py --rulebox --rulebox-intermediate` — include
+    intermediate-stage ruleboxes (slower, prints a warning)
+  - `python main.py --rulebox --rulebox-attrs attr_a,attr_b` — limit to
+    specific attributes (`--rulebox-attrs` requires `--rulebox` or
+    `--rulebox-intermediate`)
+  - `--refresh` re-fetches cached HTML; rulebox/Twig caches are separate.
+
+### Tests
+
+The offline unit test suite uses only Python's standard library `unittest` (no network, credentials, or extra dependencies required):
+
+```bash
+python -m unittest discover -s tests -t . -v
+```
+
+It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, rulebox parsing/caching/ordering/tooltip cleaning, 4- and 6-column report writing, pipeline orchestration, CLI argument wiring, GUI option controls (offscreen), and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
+
 ### 😖say good byeeeeee to tedious investigationnnnnnn
 
 ### Please remember to run `python -m pip install -r requirements.txt` first.

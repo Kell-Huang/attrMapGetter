@@ -13,7 +13,9 @@ APP_VERSION = "v0.1.0"
 # ---------------------------------------------------------------------------
 
 
-def _build_parser(settle_min: int, settle_max: int) -> argparse.ArgumentParser:
+def _build_parser() -> argparse.ArgumentParser:
+    from core.settings import resolve_path, section
+
     parser = argparse.ArgumentParser(
         prog="attrMapGetter",
         description=(
@@ -32,7 +34,7 @@ def _build_parser(settle_min: int, settle_max: int) -> argparse.ArgumentParser:
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path("output"),
+        default=resolve_path(section("paths")["out_dir"]),
         metavar="DIR",
         help="Output directory for the HTML cache and report " "(default: ./output).",
     )
@@ -42,18 +44,28 @@ def _build_parser(settle_min: int, settle_max: int) -> argparse.ArgumentParser:
         help="Ignore cached HTML and re-fetch from Productsup.",
     )
     parser.add_argument(
-        "--headless",
+        "--rulebox",
         action="store_true",
-        help="Run the browser headless.",
+        help=(
+            "Fetch applied rulebox details for export-stage attributes and "
+            "add a Ruleboxes sheet to each channel report."
+        ),
     )
     parser.add_argument(
-        "--settle",
-        type=int,
-        default=15,
-        metavar="SECONDS",
+        "--rulebox-intermediate",
+        action="store_true",
         help=(
-            f"Seconds to wait after the three markers appear "
-            f"(default: 15, range {settle_min}..{settle_max})."
+            "Also fetch intermediate-stage ruleboxes (implies --rulebox; "
+            "may significantly increase processing time)."
+        ),
+    )
+    parser.add_argument(
+        "--rulebox-attrs",
+        default="",
+        metavar="ATTRS",
+        help=(
+            "Comma-separated attribute names to limit rulebox retrieval "
+            "(default: all attributes that have ruleboxes)."
         ),
     )
     parser.add_argument(
@@ -70,27 +82,40 @@ def _build_parser(settle_min: int, settle_max: int) -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Import core.models early to read the shared settle bounds, but
-    # defer heavier modules (openpyxl, requests, playwright) by only
-    # importing PipelineOptions now.
-    from core.models import SETTLE_MAX, SETTLE_MIN, PipelineOptions
+    # Import core.models early, deferring heavier modules (openpyxl,
+    # requests, PySide6) until they are actually needed.
+    from core.models import PipelineOptions
 
-    parser = _build_parser(SETTLE_MIN, SETTLE_MAX)
+    parser = _build_parser()
     args = parser.parse_args(argv)
 
-    if not (SETTLE_MIN <= args.settle <= SETTLE_MAX):
+    stages: list[str] = []
+    if args.rulebox or args.rulebox_intermediate:
+        stages.append("export")
+    if args.rulebox_intermediate:
+        stages.append("intermediate")
+    rulebox_attrs = tuple(
+        part.strip() for part in (args.rulebox_attrs or "").split(",") if part.strip()
+    )
+    if rulebox_attrs and not stages:
         print(
-            f"[ERROR] --settle must be between {SETTLE_MIN} and "
-            f"{SETTLE_MAX} seconds.",
+            "[ERROR] --rulebox-attrs requires --rulebox "
+            "(or --rulebox-intermediate).",
             file=sys.stderr,
         )
         return 1
+    if args.rulebox_intermediate:
+        print(
+            "[WARN] Fetching intermediate-stage ruleboxes may significantly "
+            "increase processing time.",
+            file=sys.stderr,
+        )
 
     opts = PipelineOptions(
         out_dir=args.out,
         refresh=args.refresh,
-        headless=args.headless,
-        settle_seconds=args.settle,
+        rulebox_stages=tuple(stages),
+        rulebox_attrs=rulebox_attrs,
     )
 
     if args.ui == "gui":

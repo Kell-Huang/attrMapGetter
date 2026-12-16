@@ -1,38 +1,38 @@
+"""Fetch dataflow overview HTML with plain HTTP requests (no browser)."""
+
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote, urlsplit
 
-from playwright.sync_api import TimeoutError as PlaywrightTimeout
-from playwright.sync_api import sync_playwright
+import requests
 
-from .models import PipelineOptions, Selection
+from .focus import FocusError, SessionFactory
+from .http_retry import RequestCancelled, request_with_retry
+from .models import DEFAULT_AUTH_FILE, PipelineOptions, Selection
+from .settings import section
 
-# -- Constants --------------------------------------------------------------
+_hosts = section("hosts")
+_http = section("http")
+_validation = section("validation")
 
-FRAME_HOST = "dataflow.productsup.com"
-IFRAME_SELECTOR = "iframe#frame"
-CONTAINER_SELECTOR = "#dataflow-container"
-MARKERS = (
-    "source-columns",
-    "intermediate-columns",
-    "export-columns",
-)
+# Only the import + intermediate sections are mandatory. Channels without an
+# export column section are valid 4-column dataflows (export is optional).
+MARKERS = tuple(_validation["page_markers"])
 
-NAV_TIMEOUT_MS = 60_000
-CONTAINER_TIMEOUT_MS = 60_000
-MARKER_TIMEOUT_MS = 60_000
-FRAME_DISCOVERY_TIMEOUT_MS = 300_000
-CONTENT_READY_TIMEOUT_MS = 20_000
-CONTENT_STABLE_TIMEOUT_S = 120
-CONTENT_STABLE_POLL_S = 1.5
+AUTH_HOST = str(_hosts["auth_host"])
 
-# Control concurrency (2-4 is recommended to avoid rate limits)
-MAX_CONCURRENT_WORKERS = 3
+# Control concurrency (keep the load low on Productsup).
+MAX_CONCURRENT_WORKERS = int(_http["overview_workers"])
+
+REQUEST_DELAY = float(_http["overview_request_delay"])
+REQUEST_TIMEOUT = float(_http["request_timeout"])
 
 
 class FetchError(Exception):
@@ -40,7 +40,7 @@ class FetchError(Exception):
 
 
 # Signature: (done, total, selection, status)
-#   status in {"cached", "ok", "ok (retry N)", "failed", "cancelled"}
+#   status in {"cached", "ok", "failed", "cancelled"}
 ProgressFn = Callable[[int, int, Selection, str], None]
 
 
@@ -50,213 +50,134 @@ def html_path_for(opts: PipelineOptions, channel_id: str) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Frame discovery
+# URL + single fetch
 # ---------------------------------------------------------------------------
 
 
-def _wait_for_dataflow_frame(
-    page,
-    timeout_ms: int = FRAME_DISCOVERY_TIMEOUT_MS,
-    cancel_event: threading.Event | None = None,
-):
+def overview_url(sel: Selection) -> str:
     """
-    Poll until a frame whose URL contains FRAME_HOST appears.
+    Build the overview URL for a selection from its dataflow_url host.
+
+    The overview route serves the same HTML the browser used to read from
+    the dataflow iframe, without rendering or launching a browser.
     """
-    deadline = time.time() + timeout_ms / 1000.0
-    last_seen: list[str] = []
-
-    while time.time() < deadline:
-        if _is_cancelled(cancel_event):
-            raise FetchError("cancelled while discovering frame")
-
-        last_seen = []
-
-        for frame in page.frames:
-            try:
-                url = frame.url or ""
-            except Exception:  # noqa: BLE001
-                continue
-            if url and url not in last_seen:
-                last_seen.append(url)
-            if FRAME_HOST in url:
-                return frame
-
-        try:
-            el = page.query_selector(IFRAME_SELECTOR)
-            cf = el.content_frame() if el else None
-        except Exception:  # noqa: BLE001
-            cf = None
-        if cf is not None:
-            try:
-                url = cf.url or ""
-            except Exception:  # noqa: BLE001
-                url = ""
-            if url and url not in last_seen:
-                last_seen.append(url)
-            if FRAME_HOST in url:
-                return cf
-
-        time.sleep(1)
-
-    raise FetchError(
-        "dataflow frame not found. URLs seen:\n  " + "\n  ".join(last_seen)
-    )
-
-
-# ---------------------------------------------------------------------------
-# Content stability
-# ---------------------------------------------------------------------------
-
-
-def _wait_content_stable(
-    frame,
-    cancel_event: threading.Event | None,
-) -> None:
-    """
-    Block until the three dataflow sections stop growing.
-    """
-    js = """() => {
-        const keys = ['source', 'intermediate', 'export'];
-        return keys.map(k => {
-            const td = document.querySelector(
-                'td[class*="' + k + '-columns"]'
-            );
-            return td ? td.querySelectorAll('li').length : 0;
-        });
-    }"""
-    deadline = time.time() + CONTENT_STABLE_TIMEOUT_S
-    prev: list[int] | None = None
-    stable_rounds = 0
-
-    while time.time() < deadline:
-        if _is_cancelled(cancel_event):
-            return
-
-        try:
-            counts = frame.evaluate(js)
-        except Exception:  # noqa: BLE001
-            return
-
-        if not isinstance(counts, list) or len(counts) != 3:
-            return
-
-        if counts[0] == 0:
-            prev = None
-            stable_rounds = 0
-            _sleep_interruptibly(CONTENT_STABLE_POLL_S, cancel_event)
-            continue
-
-        if prev is not None and counts == prev:
-            stable_rounds += 1
-            if stable_rounds >= 2:
-                return
-        else:
-            stable_rounds = 0
-
-        prev = counts
-        _sleep_interruptibly(CONTENT_STABLE_POLL_S, cancel_event)
-
-
-# ---------------------------------------------------------------------------
-# Single fetch
-# ---------------------------------------------------------------------------
-
-
-def _fetch_one(
-    context,
-    sel: Selection,
-    out_file: Path,
-    settle_seconds: int,
-    cancel_event: threading.Event | None = None,
-) -> Path:
-    """
-    Fetch one channel's dataflow page and write its HTML to out_file.
-    """
+    if not sel.site_id:
+        raise FetchError("selection has empty site_id")
     if not sel.channel_id:
         raise FetchError("selection has empty channel_id")
     if not sel.dataflow_url:
         raise FetchError("selection has empty dataflow_url")
 
-    page = context.new_page()
+    parts = urlsplit(sel.dataflow_url)
+    if not parts.scheme or not parts.netloc:
+        raise FetchError(f"invalid dataflow_url: {sel.dataflow_url!r}")
+    base = f"{parts.scheme}://{parts.netloc}"
+    return (
+        f"{base}/index/overview/site/{quote(str(sel.site_id), safe='')}"
+        f"/channel/{quote(str(sel.channel_id), safe='')}"
+    )
+
+
+def _fetch_one(
+    factory: SessionFactory,
+    sel: Selection,
+    out_file: Path,
+    *,
+    max_retries: int = 0,
+    retry_backoff: float = 0.0,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """
+    Fetch one channel's overview page and atomically write its HTML.
+
+    Uses the shared retry helper (so 429/5xx honour Retry-After and
+    retryable statuses are handled consistently) and validates the response
+    before writing, so a truncated or login page never replaces a good
+    cache file.
+    """
+    if _is_cancelled(cancel_event):
+        raise FetchError("cancelled before request")
+
+    url = overview_url(sel)
+    _sleep_interruptibly(REQUEST_DELAY, cancel_event)
+    if _is_cancelled(cancel_event):
+        raise FetchError("cancelled before request")
+
     try:
-        try:
-            page.goto(
-                sel.dataflow_url,
-                wait_until="commit",
-                timeout=NAV_TIMEOUT_MS,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise FetchError(f"navigation failed: {type(exc).__name__}: {exc}") from exc
-
-        frame = _wait_for_dataflow_frame(page, cancel_event=cancel_event)
-
-        try:
-            frame.wait_for_selector(
-                CONTAINER_SELECTOR,
-                timeout=CONTAINER_TIMEOUT_MS,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise FetchError(
-                f"container selector not found: " f"{type(exc).__name__}: {exc}"
-            ) from exc
-
-        for marker in MARKERS:
-            try:
-                frame.wait_for_selector(
-                    f'td[class*="{marker}"]',
-                    timeout=MARKER_TIMEOUT_MS,
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise FetchError(
-                    f"marker '{marker}' not found: " f"{type(exc).__name__}: {exc}"
-                ) from exc
-
+        resp = request_with_retry(
+            factory.get(),
+            "GET",
+            url,
+            retries=max(0, int(max_retries)),
+            backoff=float(retry_backoff),
+            timeout=REQUEST_TIMEOUT,
+            cancel_event=cancel_event,
+            allow_redirects=True,
+        )
+    except RequestCancelled as exc:
+        raise FetchError("cancelled during request") from exc
+    except requests.RequestException as exc:
         if _is_cancelled(cancel_event):
-            raise FetchError("cancelled before content wait")
+            raise FetchError("cancelled during request") from exc
+        raise FetchError(f"request failed: {type(exc).__name__}: {exc}") from exc
 
-        _wait_content_stable(frame, cancel_event)
+    final_url = resp.url or ""
+    final_host = (urlsplit(final_url).hostname or "").lower()
+    if final_host == AUTH_HOST or "kc-form-login" in resp.text:
+        raise FetchError("session expired (login redirect)")
 
-        if _is_cancelled(cancel_event):
-            raise FetchError("cancelled after content wait")
+    if resp.status_code != 200:
+        raise FetchError(f"HTTP {resp.status_code}")
 
-        if settle_seconds > 0:
-            _sleep_interruptibly(settle_seconds, cancel_event)
-            if _is_cancelled(cancel_event):
-                raise FetchError("cancelled during settle")
+    if "/index/overview/" not in final_url:
+        raise FetchError(
+            f"unexpected response page (session expired?): {final_url.split('?')[0]}"
+        )
 
-        try:
-            html = frame.content()
-        except Exception as exc:  # noqa: BLE001
-            raise FetchError(f"content() failed: {type(exc).__name__}: {exc}") from exc
-    finally:
-        try:
-            page.close()
-        except Exception:  # noqa: BLE001
-            pass
-
+    html = resp.text
     if not html.strip():
         raise FetchError("fetched HTML is empty")
 
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(html, encoding="utf-8")
-
     missing = [m for m in MARKERS if m not in html]
     if missing:
-        raise FetchError(f"marker(s) missing in fetched HTML: {', '.join(missing)}")
+        hint = ""
+        if "<app-root" in html or "Productsup Platform" in html:
+            hint = (
+                " (got the new Productsup app shell; check "
+                "hosts.dataflow_base_url in config/settings.json)"
+            )
+        raise FetchError(
+            f"marker(s) missing in fetched HTML: {', '.join(missing)}{hint}"
+        )
+
+    if _is_cancelled(cancel_event):
+        raise FetchError("cancelled before write")
+
+    try:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = out_file.with_name(f"{out_file.name}.tmp")
+        tmp_file.write_text(html, encoding="utf-8")
+        os.replace(tmp_file, out_file)
+    except OSError as exc:
+        try:
+            out_file.with_name(f"{out_file.name}.tmp").unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise FetchError(f"cannot write {out_file}: {exc}") from exc
 
     return out_file
 
 
 # ---------------------------------------------------------------------------
-# Concurrency & Batch Fetch
+# Concurrency & batch fetch
 # ---------------------------------------------------------------------------
 
 
 def _thread_worker(
+    factory: SessionFactory,
     task_queue: queue.Queue,
     total: int,
     opts: PipelineOptions,
-    auth_file: Path,
     results: dict[str, Path | str],
     results_lock: threading.Lock,
     progress_state: dict[str, int],
@@ -266,55 +187,42 @@ def _thread_worker(
     on_progress: ProgressFn | None,
     cancel_event: threading.Event | None,
 ) -> None:
-    """Worker thread that runs its own isolated Playwright instance."""
+    """Worker thread that pulls channels from the shared queue."""
     try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(channel="msedge", headless=opts.headless)
+        while True:
+            if _is_cancelled(cancel_event):
+                break
             try:
-                context = browser.new_context(
-                    storage_state=str(auth_file),
-                    ignore_https_errors=True,
-                    )
-                try:
-                    while True:
-                        if _is_cancelled(cancel_event):
-                            break
+                sel = task_queue.get_nowait()
+            except queue.Empty:
+                break
 
-                        try:
-                            sel = task_queue.get_nowait()
-                        except queue.Empty:
-                            break
-
-                        status = "failed"
-                        try:
-                            status = _process_one(
-                                context,
-                                sel,
-                                opts,
-                                results,
-                                results_lock,
-                                cancel_event,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            with results_lock:
-                                if sel.channel_id not in results:
-                                    results[sel.channel_id] = (
-                                        f"ERROR: {type(exc).__name__}: {exc}"
-                                    )
-                        finally:
-                            with progress_lock:
-                                progress_state["completed"] += 1
-                                done = progress_state["completed"]
-                            if on_progress:
-                                try:
-                                    on_progress(done, total, sel, status)
-                                except Exception:  # noqa: BLE001
-                                    pass
-                            task_queue.task_done()
-                finally:
-                    _safe_close(context)
+            status = "failed"
+            try:
+                status = _process_one(
+                    factory,
+                    sel,
+                    opts,
+                    results,
+                    results_lock,
+                    cancel_event,
+                )
+            except Exception as exc:  # noqa: BLE001
+                with results_lock:
+                    if sel.channel_id not in results:
+                        results[sel.channel_id] = (
+                            f"ERROR: {type(exc).__name__}: {exc}"
+                        )
             finally:
-                _safe_close(browser)
+                with progress_lock:
+                    progress_state["completed"] += 1
+                    done = progress_state["completed"]
+                if on_progress:
+                    try:
+                        on_progress(done, total, sel, status)
+                    except Exception:  # noqa: BLE001
+                        pass
+                task_queue.task_done()
     except Exception as exc:  # noqa: BLE001
         with worker_errors_lock:
             worker_errors.append(f"{type(exc).__name__}: {exc}")
@@ -324,17 +232,22 @@ def fetch_many(
     selections: list[Selection],
     opts: PipelineOptions,
     *,
-    auth_file: Path = Path("pu_auth.json"),
+    auth_file: Path = DEFAULT_AUTH_FILE,
     on_progress: ProgressFn | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Path | str]:
     """
-    Fetch all selections concurrently, using isolated browsers per thread.
+    Fetch all selections concurrently over HTTP requests.
+
+    Returns {channel_id: html path} for successes and {channel_id: "ERROR: ..."}
+    for failures. Raises FetchError only for setup problems.
     """
     if not isinstance(auth_file, Path):
         auth_file = Path(auth_file)
     if not auth_file.exists():
-        raise FetchError(f"{auth_file} not found. Run 'python pu_login.py' first.")
+        raise FetchError(
+            f"{auth_file} not found. Run 'python login_demo.py' or click Login first."
+        )
 
     seen: set[str] = set()
     for sel in selections:
@@ -347,6 +260,11 @@ def fetch_many(
             raise FetchError(f"duplicate channel_id in selections: {sel.channel_id}")
         seen.add(sel.channel_id)
 
+    try:
+        factory = SessionFactory(auth_file)
+    except FocusError as exc:
+        raise FetchError(str(exc)) from exc
+
     opts.html_dir.mkdir(parents=True, exist_ok=True)
 
     results: dict[str, Path | str] = {}
@@ -355,8 +273,7 @@ def fetch_many(
 
     progress_state = {"completed": 0}
     progress_lock = threading.Lock()
-
-    worker_errors = []
+    worker_errors: list[str] = []
     worker_errors_lock = threading.Lock()
 
     for sel in selections:
@@ -377,20 +294,21 @@ def fetch_many(
     if not todo:
         return results
 
-    task_queue = queue.Queue()
+    task_queue: queue.Queue[Selection] = queue.Queue()
     for sel in todo:
         task_queue.put(sel)
 
     results_lock = threading.Lock()
+    worker_count = max(1, min(MAX_CONCURRENT_WORKERS, len(todo)))
 
-    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_WORKERS) as executor:
-        for _ in range(MAX_CONCURRENT_WORKERS):
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        for _ in range(worker_count):
             executor.submit(
                 _thread_worker,
+                factory,
                 task_queue,
                 total,
                 opts,
-                auth_file,
                 results,
                 results_lock,
                 progress_state,
@@ -401,11 +319,9 @@ def fetch_many(
                 cancel_event,
             )
 
-    worker_error_msg = ""
-    if worker_errors:
-        worker_error_msg = " | ".join(worker_errors)
+    worker_error_msg = " | ".join(worker_errors) if worker_errors else ""
 
-    # Drain remaining tasks if cancelled or if all worker threads crashed early
+    # Drain remaining tasks if cancelled or if all workers exited early.
     while True:
         try:
             sel = task_queue.get_nowait()
@@ -435,62 +351,46 @@ def fetch_many(
 
 
 def _process_one(
-    context,
+    factory: SessionFactory,
     sel: Selection,
     opts: PipelineOptions,
     results: dict[str, Path | str],
     results_lock: threading.Lock,
     cancel_event: threading.Event | None,
 ) -> str:
-    """Fetch one channel with retry / cancellation. Thread-safe.
-    Returns final status string for the progress callback.
-    """
+    """Fetch one channel (retries handled by the shared HTTP helper). Thread-safe."""
     if _is_cancelled(cancel_event):
         with results_lock:
             results[sel.channel_id] = "ERROR: cancelled"
         return "cancelled"
 
     out_file = html_path_for(opts, sel.channel_id)
-    last_err = ""
-    succeeded = False
-    attempt = 0
 
-    for attempt in range(opts.max_retries + 1):
+    try:
+        _fetch_one(
+            factory,
+            sel,
+            out_file,
+            max_retries=opts.max_retries,
+            retry_backoff=opts.retry_wait,
+            cancel_event=cancel_event,
+        )
+    except FetchError as exc:
         if _is_cancelled(cancel_event):
-            break
-        try:
-            _fetch_one(
-                context,
-                sel,
-                out_file,
-                opts.settle_seconds,
-                cancel_event,
-            )
-        except FetchError as exc:
-            last_err = str(exc)
-            if attempt < opts.max_retries:
-                _sleep_interruptibly(opts.retry_wait, cancel_event)
-            continue
-        except Exception as exc:  # noqa: BLE001
-            last_err = f"{type(exc).__name__}: {exc}"
-            break
-
+            with results_lock:
+                results[sel.channel_id] = "ERROR: cancelled"
+            return "cancelled"
         with results_lock:
-            results[sel.channel_id] = out_file
-        succeeded = True
-        break
-
-    if succeeded:
-        return "ok" if attempt == 0 else f"ok (retry {attempt})"
-
-    if _is_cancelled(cancel_event):
+            results[sel.channel_id] = f"ERROR: {exc}"
+        return "failed"
+    except Exception as exc:  # noqa: BLE001
         with results_lock:
-            results[sel.channel_id] = "ERROR: cancelled"
-        return "cancelled"
+            results[sel.channel_id] = f"ERROR: {type(exc).__name__}: {exc}"
+        return "failed"
 
     with results_lock:
-        results[sel.channel_id] = f"ERROR: {last_err or 'unknown error'}"
-    return "failed"
+        results[sel.channel_id] = out_file
+    return "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -520,10 +420,3 @@ def _sleep_interruptibly(seconds: float, cancel_event: threading.Event | None) -
             return
         time.sleep(min(slice_, seconds - elapsed))
         elapsed += slice_
-
-
-def _safe_close(obj) -> None:
-    try:
-        obj.close()
-    except Exception:  # noqa: BLE001
-        pass

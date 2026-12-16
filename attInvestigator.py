@@ -71,12 +71,82 @@ class PageSplitter:
 
         return td_pos if td_pos != -1 else pos
 
+    @staticmethod
+    def _collapse_tag_whitespace(tag: str) -> str:
+        """Collapse whitespace between attributes, never inside quoted values."""
+        out: list[str] = []
+        quote: str | None = None
+        pending_space = False
+        for ch in tag:
+            if quote is not None:
+                out.append(ch)
+                if ch == quote:
+                    quote = None
+                continue
+
+            if ch in ('"', "'"):
+                if pending_space and out and out[-1] not in ("<", " "):
+                    out.append(" ")
+                pending_space = False
+                quote = ch
+                out.append(ch)
+            elif ch.isspace():
+                pending_space = True
+            else:
+                if pending_space:
+                    if out and out[-1] not in ("<", " "):
+                        out.append(" ")
+                    pending_space = False
+                out.append(ch)
+        return "".join(out)
+
+    @staticmethod
+    def _normalize_html(html: str) -> str:
+        """
+        Match the whitespace shape of browser-serialized HTML.
+
+        Server responses wrap <li ...> attribute lists and sibling tags
+        across lines, while several parser patterns assume a single line
+        (e.g. ``connection="..." field="..."`` and ``</li><li ...``).
+        Collapsing whitespace inside tags (outside quoted values) and
+        between adjacent tags keeps the regexes stable for both raw and
+        rendered HTML without touching the ``\\x1f`` connection separator.
+        """
+        out: list[str] = []
+        i = 0
+        n = len(html)
+        while i < n:
+            if html[i] != "<":
+                out.append(html[i])
+                i += 1
+                continue
+            j = i + 1
+            quote: str | None = None
+            while j < n:
+                ch = html[j]
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                elif ch in ('"', "'"):
+                    quote = ch
+                elif ch == ">":
+                    break
+                j += 1
+            if j < n and html[j] == ">":
+                out.append(PageSplitter._collapse_tag_whitespace(html[i : j + 1]))
+                i = j + 1
+            else:
+                out.append(html[i:])
+                break
+        return re.sub(r">[ \t\r\n]+<", "><", "".join(out))
+
     def split(self, html: str):
         """Return (import_section, inter_section, export_section, has_export).
 
         When the export section is missing, it is returned as an empty
         string and has_export is False.
         """
+        html = self._normalize_html(html)
         idx_import = self._find_td_start(
             html,
             self.IMPORT_MARKER,
@@ -119,10 +189,39 @@ class ImportParser:
         self.attr_pattern = r'(?<=data-name=").+?(?=")'
         self.connection_pattern = r'(?<=connection=")[^"]+(?=" field=")'
         self.item_pattern = r'(?<=<li class="list-field source-field).+(?=>)'
-        self.adit_suc_pattern = (
-            r"(?<=</li><li class=).+" r'|(?<=data-original-title=").+(?="></i>)'
+        # Tooltips moved from data-original-title (browser-rendered DOM) to
+        # title (raw server HTML). Accept both; negative lookbehind avoids
+        # matching the "title=" inside "data-original-title=".
+        self.tooltip_pattern = re.compile(
+            r'(?<![\w-])(?:data-original-title|title)\s*=\s*"([^"]*)"'
         )
-        self.warning_pattern = r"&lt;strong&gt;Warning&lt;/strong&gt"
+        # Missing columns are flagged with missing="1" / .missing-column on
+        # the current build; keep the older Warning tooltip as fallback.
+        self.warning_pattern = re.compile(
+            r'\bmissing="(?!")'
+            r'|class="[^"]*\bmissing-column\b'
+            r'|&lt;strong&gt;Warning&lt;/strong&gt;'
+        )
+
+    @staticmethod
+    def _clean_source_note(raw_note: str) -> str:
+        """Decode HTML entities/tags in an additional-source tooltip."""
+        text = raw_note or ""
+        for _ in range(3):
+            decoded = unescape(text)
+            if decoded == text:
+                break
+            text = decoded
+        text = re.sub(
+            r"<br\s*/?>\s*Additional\s*-\s*",
+            ";",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"<br\s*/?>", ";", text, flags=re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", "", text)
+        parts = [part.strip() for part in text.split(";") if part.strip()]
+        return ";".join(parts)
 
     def read(self, section: str) -> list:
         """Return [(attr_name, connection_str), ...].
@@ -159,49 +258,64 @@ class ImportParser:
         return result
 
     def read_additional(self, section: str) -> list:
-        """Return [(attr_name, source_note), ...] for additional sources."""
-        adit_suc = re.findall(
-            self.adit_suc_pattern,
-            section,
-        )
-        total = len(adit_suc)
-        adis_pattern = r"(?<=Additional - ).+"
+        """Return [(attr_name, source_note), ...] for additional sources.
 
-        paired = [
-            (adit_suc[i], adit_suc[i + 1])
-            for i in range(0, total - 1)
-            if "Additional - " in adit_suc[i + 1]
-        ]
+        Each source column carries its extra data sources in a tooltip on the
+        ellipsis icon. Multiple sources are separated by
+        ``<br/>Additional - `` (entity-escaped in raw HTML).
+        """
+        items = re.findall(self.item_pattern, section)
+        result = []
+        seen = set()
 
-        return [
-            (
-                re.search(
-                    self.attr_pattern,
-                    data[0],
-                ).group(0),
-                re.search(
-                    adis_pattern,
-                    data[1],
-                ).group(0),
-            )
-            for data in paired
-        ]
+        for item in items:
+            attr_match = re.search(self.attr_pattern, item)
+
+            if not attr_match:
+                continue
+
+            attr_name = attr_match.group(0)
+            notes = []
+
+            for value in self.tooltip_pattern.findall(item):
+                if "Additional - " not in value:
+                    continue
+
+                raw_note = value.split("Additional - ", 1)[1]
+                clean = self._clean_source_note(raw_note)
+
+                if clean:
+                    notes.append(clean)
+
+            if not notes:
+                continue
+
+            note = ";".join(dict.fromkeys(notes))
+            key = (attr_name, note)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+            result.append(key)
+
+        return result
 
     def read_missing(self, section: str) -> list:
-        """Return attr names whose import cell shows a Warning marker."""
-        items = re.findall(
-            self.item_pattern,
-            section,
-        )
+        """Return attr names whose import cell is flagged as missing."""
+        items = re.findall(self.item_pattern, section)
+        result = []
 
-        return [
-            re.search(
-                self.attr_pattern,
-                item,
-            ).group(0)
-            for item in items
-            if self.warning_pattern in item
-        ]
+        for item in items:
+            if not self.warning_pattern.search(item):
+                continue
+
+            attr_match = re.search(self.attr_pattern, item)
+
+            if attr_match:
+                result.append(attr_match.group(0))
+
+        return result
 
 
 class IntermediateParser:
@@ -1038,39 +1152,26 @@ class AttrInvestigator:
 
             row[-1] = source
 
+    @staticmethod
+    def _decode_entities(text: str) -> str:
+        """Decode entity-encoded names (raw HTML encodes spaces / accents)."""
+        if "&" not in text:
+            return text
+        for _ in range(3):
+            decoded = unescape(text)
+            if decoded == text:
+                break
+            text = decoded
+        return text
+
     def clear_data(self):
         """Clear the nonsense html character in the import and intermediate"""
         for complete_attr in self.complete_attrs:
-            complete_attr[0] = re.sub(
-                "(&gt;)",
-                ">",
-                re.sub(
-                    "(&amp;)",
-                    "&",
-                    complete_attr[0],
-                ),
-            )
-
-            complete_attr[2] = re.sub(
-                "(&gt;)",
-                ">",
-                re.sub(
-                    "(&amp;)",
-                    "&",
-                    complete_attr[2],
-                ),
-            )
+            complete_attr[0] = self._decode_entities(complete_attr[0])
+            complete_attr[2] = self._decode_entities(complete_attr[2])
 
             if self.has_export:
-                complete_attr[4] = re.sub(
-                    "(&gt;)",
-                    ">",
-                    re.sub(
-                        "(&amp;)",
-                        "&",
-                        complete_attr[4],
-                    ),
-                )
+                complete_attr[4] = self._decode_entities(complete_attr[4])
 
             if len(complete_attr) >= 4:
                 note = complete_attr[-1]

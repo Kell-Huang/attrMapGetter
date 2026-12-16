@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .models import DATAFLOW_BASE_URL, DEFAULT_API_BASE_URL
+from .settings import resolve_path, section
 
 
 class CredentialsError(Exception):
@@ -13,7 +14,7 @@ class CredentialsError(Exception):
 
 
 def load_credentials(
-    path: Path = Path("config/credentials.json"),
+    path: Path | None = None,
 ) -> dict:
     """
     Load Productsup credentials.
@@ -24,7 +25,7 @@ def load_credentials(
           "productsup": {
             "token": "client_id:client_secret",
             "base_url": "https://platform.productsup.com",
-            "dataflow_base_url": "https://platform.productsup.com"
+            "dataflow_base_url": "https://dataflow.productsup.com"
           }
         }
 
@@ -38,6 +39,10 @@ def load_credentials(
     `base_url` and `dataflow_base_url` fall back to their respective
     defaults when missing, empty, or None. Only `token` is required.
     """
+    if path is None:
+        path = resolve_path(section("paths")["credentials_file"])
+    elif not isinstance(path, Path):
+        path = Path(path)
     if not path.exists():
         raise CredentialsError(
             f"Credentials file not found: {path}. "

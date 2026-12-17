@@ -64,8 +64,17 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         metavar="ATTRS",
         help=(
-            "Comma-separated attribute names to limit rulebox retrieval "
-            "(default: all attributes that have ruleboxes)."
+            "Comma-separated attribute names/keywords to limit rulebox "
+            "retrieval (default: all attributes that have ruleboxes)."
+        ),
+    )
+    parser.add_argument(
+        "--rulebox-attr-match",
+        choices=("exact", "broad"),
+        default=None,
+        help=(
+            "How --rulebox-attrs are matched: 'exact' compares full names "
+            "case-insensitively (default), 'broad' matches any substring."
         ),
     )
     parser.add_argument(
@@ -104,6 +113,12 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.rulebox_attr_match and not rulebox_attrs:
+        print(
+            "[ERROR] --rulebox-attr-match requires --rulebox-attrs.",
+            file=sys.stderr,
+        )
+        return 1
     if args.rulebox_intermediate:
         print(
             "[WARN] Fetching intermediate-stage ruleboxes may significantly "
@@ -116,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         refresh=args.refresh,
         rulebox_stages=tuple(stages),
         rulebox_attrs=rulebox_attrs,
+        rulebox_attr_match=args.rulebox_attr_match or "exact",
     )
 
     if args.ui == "gui":

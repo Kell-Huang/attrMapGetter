@@ -225,11 +225,14 @@ def run(opts: PipelineOptions | None = None) -> int:
     print(f"[INFO] Dataflow base URL: {dataflow_base_url}")
     if opts.rulebox_stages:
         stages_text = " + ".join(opts.rulebox_stages)
-        attrs_text = (
-            f", attrs: {', '.join(opts.rulebox_attrs)}"
-            if opts.rulebox_attrs
-            else ""
-        )
+        attrs_text = ""
+        if opts.rulebox_attrs:
+            mode = (
+                "broad"
+                if (opts.rulebox_attr_match or "exact") == "broad"
+                else "exact"
+            )
+            attrs_text = f", attrs ({mode}): {', '.join(opts.rulebox_attrs)}"
         print(f"[INFO] Rulebox details:  {stages_text}{attrs_text}")
 
     try:

@@ -43,7 +43,11 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(window._rulebox_inter_check.isChecked())
         self.assertFalse(window._rulebox_inter_check.isEnabled())
         self.assertFalse(window._rulebox_attrs_edit.isEnabled())
+        self.assertFalse(window._rulebox_attr_match_combo.isEnabled())
         self.assertFalse(window._rulebox_attrs_label.isEnabled())
+        self.assertEqual(
+            window._rulebox_attr_match_combo.currentData(), "exact"
+        )
         self.assertFalse(window._refresh_check.isChecked())
 
     def test_initial_options_are_applied(self) -> None:
@@ -53,6 +57,7 @@ class GuiOptionTests(unittest.TestCase):
             refresh=True,
             rulebox_stages=("export", "intermediate"),
             rulebox_attrs=("a", "b"),
+            rulebox_attr_match="broad",
         )
         window = self._window(opts)
         self.assertTrue(window._refresh_check.isChecked())
@@ -60,6 +65,10 @@ class GuiOptionTests(unittest.TestCase):
         self.assertTrue(window._rulebox_inter_check.isChecked())
         self.assertTrue(window._rulebox_inter_check.isEnabled())
         self.assertTrue(window._rulebox_attrs_edit.isEnabled())
+        self.assertTrue(window._rulebox_attr_match_combo.isEnabled())
+        self.assertEqual(
+            window._rulebox_attr_match_combo.currentData(), "broad"
+        )
         self.assertEqual(window._rulebox_attrs_edit.text(), "a, b")
         self.assertEqual(window._out_edit.text(), str(out_dir))
 
@@ -76,6 +85,7 @@ class GuiOptionTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(window._rulebox_inter_check.isEnabled())
         self.assertTrue(window._rulebox_attrs_edit.isEnabled())
+        self.assertTrue(window._rulebox_attr_match_combo.isEnabled())
 
         with mock.patch.object(
             gui.QMessageBox, "question", return_value=gui.QMessageBox.Yes
@@ -90,6 +100,7 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(window._rulebox_inter_check.isChecked())
         self.assertFalse(window._rulebox_inter_check.isEnabled())
         self.assertFalse(window._rulebox_attrs_edit.isEnabled())
+        self.assertFalse(window._rulebox_attr_match_combo.isEnabled())
 
     def test_declining_intermediate_restores_master_switch(self) -> None:
         window = self._window()
@@ -102,6 +113,7 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(window._rulebox_inter_check.isChecked())
         self.assertFalse(window._rulebox_inter_check.isEnabled())
         self.assertFalse(window._rulebox_attrs_edit.isEnabled())
+        self.assertFalse(window._rulebox_attr_match_combo.isEnabled())
 
     def test_start_collects_rulebox_stages_from_checkboxes(self) -> None:
         from tests import make_selection
@@ -120,12 +132,16 @@ class GuiOptionTests(unittest.TestCase):
             self.app.processEvents()
         window._out_edit.setText(str(self.tmp))
         window._rulebox_attrs_edit.setText("attr_a, attr_b")
+        window._rulebox_attr_match_combo.setCurrentIndex(
+            window._rulebox_attr_match_combo.findData("broad")
+        )
         window._on_start_clicked()
 
         self.assertEqual(len(captured), 1)
         opts = captured[0]
         self.assertEqual(opts.rulebox_stages, ("export", "intermediate"))
         self.assertEqual(opts.rulebox_attrs, ("attr_a", "attr_b"))
+        self.assertEqual(opts.rulebox_attr_match, "broad")
         self.assertEqual(opts.out_dir, self.tmp)
 
 

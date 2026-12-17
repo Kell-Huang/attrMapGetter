@@ -30,6 +30,7 @@ class MainArgumentTests(unittest.TestCase):
         self.assertFalse(args.rulebox)
         self.assertFalse(args.rulebox_intermediate)
         self.assertEqual(args.rulebox_attrs, "")
+        self.assertIsNone(args.rulebox_attr_match)
 
     def test_rulebox_attrs_without_rulebox_fails(self) -> None:
         err = io.StringIO()
@@ -37,6 +38,13 @@ class MainArgumentTests(unittest.TestCase):
             rc = app_main.main(["--rulebox-attrs", "a,b"])
         self.assertEqual(rc, 1)
         self.assertIn("--rulebox-attrs requires --rulebox", err.getvalue())
+
+    def test_rulebox_attr_match_without_attrs_fails(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = app_main.main(["--rulebox", "--rulebox-attr-match", "broad"])
+        self.assertEqual(rc, 1)
+        self.assertIn("--rulebox-attr-match requires --rulebox-attrs", err.getvalue())
 
     def test_cli_options_are_passed_to_pipeline_options(self) -> None:
         with mock.patch.object(ui_cli, "run", return_value=0) as run:
@@ -56,8 +64,26 @@ class MainArgumentTests(unittest.TestCase):
         opts = run.call_args.args[0]
         self.assertEqual(opts.rulebox_stages, ("export",))
         self.assertEqual(opts.rulebox_attrs, ("a", "b"))
+        self.assertEqual(opts.rulebox_attr_match, "exact")
         self.assertTrue(opts.refresh)
         self.assertEqual(opts.out_dir, self.tmp)
+
+    def test_cli_broad_attr_match_passed_through(self) -> None:
+        with mock.patch.object(ui_cli, "run", return_value=0) as run:
+            rc = app_main.main(
+                [
+                    "--ui",
+                    "cli",
+                    "--rulebox",
+                    "--rulebox-attrs",
+                    "attr",
+                    "--rulebox-attr-match",
+                    "broad",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        opts = run.call_args.args[0]
+        self.assertEqual(opts.rulebox_attr_match, "broad")
 
     def test_intermediate_warns_and_enables_both_stages(self) -> None:
         err = io.StringIO()

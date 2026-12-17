@@ -23,7 +23,7 @@ import threading
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from . import focus
 from .focus import STAGE_EXPORT, STAGE_INTERMEDIATE
@@ -785,28 +785,48 @@ def parse_focus_page(
 # ---------------------------------------------------------------------------
 
 
+ATTR_MATCH_EXACT = "exact"
+ATTR_MATCH_BROAD = "broad"
+
+
+def _attr_matcher(
+    attrs: Iterable[str] | None, match: str
+) -> Callable[[str], bool] | None:
+    """Build an attribute-name predicate; None means "accept everything"."""
+    tokens = [
+        a.strip().lower() for a in (attrs or ()) if a and str(a).strip()
+    ]
+    if not tokens:
+        return None
+    if (match or ATTR_MATCH_EXACT).strip().lower() == ATTR_MATCH_BROAD:
+        return lambda name: any(t in name.lower() for t in tokens)
+    allow = set(tokens)
+    return lambda name: name.lower() in allow
+
+
 def collect_targets(
     rows: list[list[str]],
     html_text: str,
     stages: Sequence[str],
     attrs: Iterable[str] | None = None,
+    match: str = ATTR_MATCH_EXACT,
 ) -> list[focus.FocusTarget]:
     """
     Find attributes that carry ruleboxes for the requested stages.
 
     Attributes whose rule column is empty have no applied ruleboxes and are
     skipped, so no focus page request is made for them. When `attrs` is
-    non-empty, only attributes whose name is listed are kept.
+    non-empty, only attributes whose name matches are kept: "exact" compares
+    the full name case-insensitively, "broad" matches any case-insensitive
+    substring.
     """
     wanted_stages = [
         s for s in stages if s in (STAGE_EXPORT, STAGE_INTERMEDIATE)
     ]
-    allow = {
-        a.strip().lower() for a in (attrs or ()) if a and str(a).strip()
-    } or None
+    allowed = _attr_matcher(attrs, match)
 
-    def allowed(name: str) -> bool:
-        return allow is None or name.lower() in allow
+    def is_allowed(name: str) -> bool:
+        return allowed is None or allowed(name)
 
     targets: list[focus.FocusTarget] = []
     seen: set[tuple[str, str]] = set()
@@ -820,7 +840,7 @@ def collect_targets(
             rule = (row[3] or "").strip()
             if not attr or not rule or attr == PLACEHOLDER:
                 continue
-            if not allowed(attr):
+            if not is_allowed(attr):
                 continue
             key = (STAGE_EXPORT, attr)
             if key in seen:
@@ -841,7 +861,7 @@ def collect_targets(
             rule = (row[1] or "").strip()
             if not attr or not rule or attr == PLACEHOLDER:
                 continue
-            if not allowed(attr):
+            if not is_allowed(attr):
                 continue
             key = (STAGE_INTERMEDIATE, attr)
             if key in seen:
@@ -1047,7 +1067,13 @@ def apply_one(
             _read_html(result.html_path) if STAGE_EXPORT in stages else ""
         )
         attrs_filter = tuple(opts.rulebox_attrs or ())
-        targets = collect_targets(result.rows, html_text, stages, attrs_filter)
+        targets = collect_targets(
+            result.rows,
+            html_text,
+            stages,
+            attrs_filter,
+            match=opts.rulebox_attr_match,
+        )
         if not targets:
             print(
                 f"[INFO] rulebox: no matching attributes for {sel.channel_name}"

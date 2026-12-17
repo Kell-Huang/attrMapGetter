@@ -148,8 +148,11 @@ class PipelineOptions:
     # Rulebox detail retrieval. Empty tuple = disabled. Values are subsets
     # of ("export", "intermediate"); non-empty rulebox_attrs limits which
     # attribute names are fetched (empty = all attributes with ruleboxes).
+    # rulebox_attr_match: "exact" (case-insensitive full name) or "broad"
+    # (case-insensitive substring match).
     rulebox_stages: tuple[str, ...] = ()
     rulebox_attrs: tuple[str, ...] = ()
+    rulebox_attr_match: str = "exact"
 
     @property
     def html_dir(self) -> Path:

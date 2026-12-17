@@ -540,6 +540,10 @@ class AttrMapGetterWindow(QMainWindow):
         self._refresh_check.setChecked(bool(opts.refresh))
         self._out_edit.setText(str(opts.out_dir))
         self._rulebox_attrs_edit.setText(", ".join(opts.rulebox_attrs or ()))
+        match = "broad" if opts.rulebox_attr_match == "broad" else "exact"
+        self._rulebox_attr_match_combo.setCurrentIndex(
+            self._rulebox_attr_match_combo.findData(match)
+        )
 
         stages = tuple(opts.rulebox_stages or ())
         master = bool(stages)
@@ -702,12 +706,21 @@ class AttrMapGetterWindow(QMainWindow):
             "optional, comma-separated; empty = all attrs with ruleboxes"
         )
         self._rulebox_attrs_edit.setEnabled(False)
+        self._rulebox_attr_match_combo = QComboBox()
+        self._rulebox_attr_match_combo.addItem("Exact", "exact")
+        self._rulebox_attr_match_combo.addItem("Broad (contains)", "broad")
+        self._rulebox_attr_match_combo.setToolTip(
+            "How Rulebox attrs are matched: Exact compares full attribute "
+            "names (case-insensitive); Broad matches any substring."
+        )
+        self._rulebox_attr_match_combo.setEnabled(False)
         self._rulebox_check.toggled.connect(self._on_rulebox_toggled)
         self._rulebox_inter_check.toggled.connect(
             self._on_rulebox_intermediate_toggled
         )
         rulebox_attrs_row.addWidget(self._rulebox_attrs_label)
         rulebox_attrs_row.addWidget(self._rulebox_attrs_edit, 1)
+        rulebox_attrs_row.addWidget(self._rulebox_attr_match_combo)
 
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
@@ -1204,6 +1217,7 @@ class AttrMapGetterWindow(QMainWindow):
         self._rulebox_inter_check.setEnabled(checked)
         self._rulebox_attrs_label.setEnabled(checked)
         self._rulebox_attrs_edit.setEnabled(checked)
+        self._rulebox_attr_match_combo.setEnabled(checked)
         if not checked:
             self._rulebox_inter_check.blockSignals(True)
             self._rulebox_inter_check.setChecked(False)
@@ -1351,6 +1365,9 @@ class AttrMapGetterWindow(QMainWindow):
             for part in self._rulebox_attrs_edit.text().split(",")
             if part.strip()
         )
+        rulebox_attr_match = (
+            str(self._rulebox_attr_match_combo.currentData() or "exact")
+        )
         opts = PipelineOptions(
             out_dir=Path(
                 self._out_edit.text().strip()
@@ -1359,6 +1376,7 @@ class AttrMapGetterWindow(QMainWindow):
             refresh=self._refresh_check.isChecked(),
             rulebox_stages=tuple(rulebox_stages),
             rulebox_attrs=rulebox_attrs,
+            rulebox_attr_match=rulebox_attr_match,
         )
         self._active_reports_dir = opts.report_dir
 
@@ -1454,7 +1472,8 @@ class AttrMapGetterWindow(QMainWindow):
             f"out_dir={opts.out_dir}, refresh={opts.refresh}, "
             f"rulebox={'+'.join(opts.rulebox_stages) or 'off'}"
             + (
-                f" ({', '.join(opts.rulebox_attrs)})"
+                f" ({opts.rulebox_attr_match}: "
+                f"{', '.join(opts.rulebox_attrs)})"
                 if opts.rulebox_attrs
                 else ""
             ),

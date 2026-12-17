@@ -322,6 +322,61 @@ class RuleBoxTargetTests(unittest.TestCase):
         )
         self.assertEqual(filtered_out, [])
 
+    def test_collect_targets_broad_matches_substring(self) -> None:
+        html = (
+            '<a href="/index/slimedit/site/100/channel/500/ef/c%3A12/focus/export"'
+            ' title="Exp &amp; Attr">x</a>'
+        )
+        rows = [["Imp", "Rule", "Inter", "RuleX", "Exp & Attr", "Src"]]
+        broad = rulebox.collect_targets(
+            rows,
+            html,
+            (focus.STAGE_EXPORT,),
+            attrs=("attr",),
+            match=rulebox.ATTR_MATCH_BROAD,
+        )
+        self.assertEqual(
+            [(t.stage, t.attr) for t in broad], [("export", "Exp & Attr")]
+        )
+        exact = rulebox.collect_targets(
+            rows,
+            html,
+            (focus.STAGE_EXPORT,),
+            attrs=("attr",),
+            match=rulebox.ATTR_MATCH_EXACT,
+        )
+        self.assertEqual(exact, [])
+        none_broad = rulebox.collect_targets(
+            rows,
+            html,
+            (focus.STAGE_EXPORT,),
+            attrs=("missing",),
+            match=rulebox.ATTR_MATCH_BROAD,
+        )
+        self.assertEqual(none_broad, [])
+
+    def test_collect_targets_broad_matches_intermediate_and_any_token(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "RuleX", "ExpAttr", "Src"]]
+        targets = rulebox.collect_targets(
+            rows,
+            "",
+            (focus.STAGE_INTERMEDIATE,),
+            attrs=("nope", "inter"),
+            match=rulebox.ATTR_MATCH_BROAD,
+        )
+        self.assertEqual(
+            [(t.stage, t.attr) for t in targets],
+            [("intermediate", "Inter")],
+        )
+        exact = rulebox.collect_targets(
+            rows,
+            "",
+            (focus.STAGE_INTERMEDIATE,),
+            attrs=("int",),
+            match=rulebox.ATTR_MATCH_EXACT,
+        )
+        self.assertEqual(exact, [])
+
     def test_collect_targets_reports_missing_field_id(self) -> None:
         rows = [["Imp", "Rule", "Inter", "RuleX", "ExpAttr", "Src"]]
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -538,6 +593,31 @@ class RuleBoxApplyTests(unittest.TestCase):
         ) as fetch2:
             rulebox.apply_one(refreshed_result, self._opts(rulebox_stages=("export",), refresh=True), self.auth)
         self.assertEqual(fetch2.call_count, 1)
+
+    def test_apply_one_forwards_broad_attr_match(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]
+        html_path = self._write_html("ExpAttr")
+        page = focus_page(
+            make_ul("dataflow-ul-output", [make_box("9")]),
+            column_title("ExpAttr"),
+        )
+        opts = self._opts(
+            rulebox_stages=("export",),
+            rulebox_attrs=("attr",),
+            rulebox_attr_match=rulebox.ATTR_MATCH_BROAD,
+        )
+        with mock.patch.object(
+            rulebox.focus,
+            "fetch_pages",
+            side_effect=lambda targets, *a, **k: [
+                focus.FocusPage(t, html=page) for t in targets
+            ],
+        ) as fetch:
+            result = self._result(rows, html_path)
+            rulebox.apply_one(result, opts, self.auth)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(result.ruleboxes), 1)
+        self.assertEqual(result.ruleboxes[0].attribute, "ExpAttr")
 
     def test_export_page_bonus_intermediate_boxes_share_site_cache(self) -> None:
         rows = [["Imp1", "Rule", "Inter1", "ExpRule", "Exp1", "Main Source"]]

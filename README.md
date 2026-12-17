@@ -5,7 +5,8 @@ workbook per channel.
 
 Pipeline: **select project/site/channel → fetch iframe HTML → parse
 attributes (plus Twig references) → optionally fetch rulebox details →
-write per-channel reports**.
+write per-channel reports (plus an optional cross-channel Ruleboxes
+summary)**.
 
 All network access is plain `requests` (no browser automation or
 Playwright dependency).
@@ -26,7 +27,8 @@ Playwright dependency).
 │   - Login button (email+password → authenticator OTP, pure requests) │
 │   - "Remember password" option (Windows DPAPI-encrypted local file)  │
 │   - Options card (refresh / "Fetch rulebox details" master toggle    │
-│     + optional intermediate stage + rulebox attrs / out dir)         │
+│     + optional intermediate stage + rulebox attrs + Exact/Broad mode │
+│     + out dir)                                                       │
 │   - Log card, progress bar, status                                   │
 │                                                                      │
 │   LoginWorker(QThread) / LoginDialog                                 │
@@ -97,6 +99,7 @@ Playwright dependency).
 │ core/twig.py                      Text Template references           │
 │   - fetches intermediate / export focus pages                        │
 │   - appends rows for Twig-referenced attributes                      │
+│   - shares intermediate cache per site; export cache per channel     │
 │                                                                      │
 │ core/rulebox.py                   Applied rulebox details            │
 │   - fetches focus/intermediate pages for attributes with ruleboxes   │
@@ -107,6 +110,7 @@ Playwright dependency).
 │ core/reporter.py                  openpyxl                           │
 │   - one .xlsx per successful channel                                 │
 │   - adds a Ruleboxes sheet when rulebox details were fetched         │
+│   - cross-channel Ruleboxes summary workbook when any ruleboxes      │
 │   - _errors.xlsx when any channel failed                             │
 │                                                                      │
 │ core/api.py                       Productsup REST                    │
@@ -183,12 +187,15 @@ attrMapGetter/
     ├── html/
     │   └── slimedit_{channel_id}.txt          Per-channel HTML cache
     ├── cache/
-    │   ├── twig/{channel_id}.json             Per-channel Twig cache
+    │   ├── twig/
+    │   │   ├── export/{channel_id}.json       Export-stage Twig cache (per channel)
+    │   │   └── intermediate/site_{site_id}.json Intermediate-stage Twig cache (per site)
     │   └── rulebox/
     │       ├── export/{channel_id}.json       Export-stage rulebox cache
     │       └── intermediate/site_{site_id}.json Intermediate-stage cache
     └── reports/
         ├── {project}/{name}__{timestamp}.xlsx One file per successful channel
+        ├── Ruleboxes_summary__{timestamp}.xlsx Cross-channel ruleboxes (if any)
         └── _errors.xlsx                       Only when some channels failed
 ```
 
@@ -200,12 +207,13 @@ path templates and default login URL), `http` (timeouts, worker counts,
 request pacing, retry policy), `paths` (auth, credentials, output,
 saved-login and style files), `login`, `validation` (required HTML
 markers: `source-columns` and `intermediate-columns`; an export section
-is detected when present) and `report` (file / sheet names and timestamp
-format). Relative paths in `paths` are resolved against the project root,
-not the process working directory, so the app can be launched from any
-directory. Set `ATTRMAPGETTER_CONFIG` to load an alternative settings
-file. Channels without an export section (4-column dataflows) are
-supported end-to-end.
+is detected when present) and `report` (file / sheet names,
+`rulebox_summary_prefix` for the cross-channel workbook, and timestamp
+format). Relative paths in `paths` are resolved against the project
+root, not the process working directory, so the app can be launched
+from any directory. Set `ATTRMAPGETTER_CONFIG` to load an alternative
+settings file. Channels without an export section (4-column dataflows)
+are supported end-to-end.
 
 Focus-page throughput is tuned under `http`:
 - `focus_workers` — parallel workers fetching focus pages (default 6)
@@ -241,8 +249,21 @@ host per installation.
     intermediate-stage ruleboxes (slower, prints a warning)
   - `python main.py --rulebox --rulebox-attrs attr_a,attr_b` — limit to
     specific attributes (`--rulebox-attrs` requires `--rulebox` or
-    `--rulebox-intermediate`)
+    `--rulebox-intermediate`). Matching is case-insensitive exact by
+    default; add `--rulebox-attr-match broad` to match any substring
+    (e.g. `attr` matches `Attr A`). The GUI exposes the same mode as
+    Exact / Broad (contains) next to **Rulebox attrs**.
+  - When at least one rulebox is retrieved, a cross-channel
+    `Ruleboxes_summary__{timestamp}.xlsx` is also written to the root of
+    `output/reports`. It has one `Ruleboxes` sheet (one row per rulebox)
+    with `Project` / `Project ID` / `Site` / `Site ID` / `Feed` /
+    `Channel ID` columns ahead of the regular Ruleboxes columns; channel
+    reports stay in their project subfolders.
   - `--refresh` re-fetches cached HTML; rulebox/Twig caches are separate.
+    Twig intermediate caches are shared per site, so refresh clears each
+    site's intermediate Twig cache at most once per run and later channels
+    reuse the fresh templates. Old unversioned Twig caches are ignored and
+    rebuilt automatically.
 
 ### Tests
 
@@ -252,7 +273,7 @@ The offline unit test suite uses only Python's standard library `unittest` (no n
 python -m unittest discover -s tests -t . -v
 ```
 
-It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, rulebox parsing/caching/ordering/tooltip cleaning, 4- and 6-column report writing, pipeline orchestration, CLI argument wiring, GUI option controls (offscreen), and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
+It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation and per-site shared Twig caching, rulebox parsing/caching/ordering/tooltip cleaning, exact/broad attribute matching, 4- and 6-column report writing, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, pipeline orchestration, CLI argument wiring, GUI option controls (offscreen), and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
 
 ### 😖say good byeeeeee to tedious investigationnnnnnn
 

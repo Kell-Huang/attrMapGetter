@@ -120,6 +120,46 @@ class PipelineTests(unittest.TestCase):
             rulebox_apply.call_args.args[0].selection.channel_id, "1"
         )
 
+    def test_twig_refresh_state_is_shared_between_channels(self) -> None:
+        selections = [
+            make_selection("600", site_id="100"),
+            make_selection("601", site_id="100"),
+        ]
+        opts = PipelineOptions(out_dir=self.tmp, refresh=True)
+
+        def fake_fetch(sels, options, **kwargs):
+            return {
+                sel.channel_id: write_text(
+                    options.html_dir / f"slimedit_{sel.channel_id}.txt", "html"
+                )
+                for sel in sels
+            }
+
+        captured: list[object] = []
+
+        def fake_twig(
+            result, options, auth_file, cancel_event=None, refreshed_sites=None
+        ):
+            captured.append(refreshed_sites)
+
+        with mock.patch.object(fetcher, "fetch_many", side_effect=fake_fetch):
+            with mock.patch.object(
+                parser,
+                "parse_html",
+                return_value=([["Imp", "Rule", "Inter", "Main Source"]], False),
+            ):
+                with mock.patch.object(
+                    pipeline.twig, "apply_one", side_effect=fake_twig
+                ):
+                    with mock.patch.object(
+                        reporter, "write_reports", return_value=[]
+                    ):
+                        pipeline.run(selections, opts)
+
+        self.assertEqual(len(captured), 2)
+        self.assertIsInstance(captured[0], set)
+        self.assertIs(captured[0], captured[1])
+
     def test_fetch_setup_failure_raises_pipeline_error(self) -> None:
         opts = PipelineOptions(out_dir=self.tmp)
         with mock.patch.object(

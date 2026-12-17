@@ -158,7 +158,7 @@ class PipelineOptions:
 
     @property
     def twig_cache_dir(self) -> Path:
-        """Where per-channel Twig template caches live."""
+        """Twig cache root (intermediate per site, export per channel)."""
         return self.out_dir / "cache" / "twig"
 
     @property

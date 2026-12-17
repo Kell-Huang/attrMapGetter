@@ -48,6 +48,11 @@ BUILTIN_VARS = frozenset({"currentValue"})
 PLACEHOLDER = "[Column not defined]"
 MISSING_SOURCE = "Missing Source"
 
+# Bump when the cache JSON layout changes; older files are ignored and the
+# affected focus pages are re-fetched automatically.
+CACHE_VERSION = 1
+CACHE_VERSION_KEY = "__version__"
+
 _TEXT_TEMPLATE_RE = re.compile(r"text\s+template", re.IGNORECASE)
 _TEXTAREA_RE = re.compile(
     r'<textarea\b'
@@ -246,8 +251,37 @@ def fetch_all(
 # ---------------------------------------------------------------------------
 
 
-def cache_path(cache_dir: Path, channel_id: str) -> Path:
-    return cache_dir / f"{channel_id}.json"
+def intermediate_cache_path(cache_dir: Path, site_id: str) -> Path:
+    """Site-level cache for intermediate-stage templates."""
+    return cache_dir / "intermediate" / f"site_{site_id}.json"
+
+
+def export_cache_path(cache_dir: Path, channel_id: str) -> Path:
+    """Per-channel cache for export-stage templates."""
+    return cache_dir / "export" / f"{channel_id}.json"
+
+
+def cache_path(cache_dir: Path, stage: str, scope_id: str) -> Path:
+    """
+    Cache path for one stage.
+
+    Intermediate templates are shared by every channel on a site; export
+    templates stay per-channel because export columns / field ids are
+    channel-specific.
+    """
+    if stage == STAGE_INTERMEDIATE:
+        return intermediate_cache_path(cache_dir, scope_id)
+    if stage == STAGE_EXPORT:
+        return export_cache_path(cache_dir, scope_id)
+    raise ValueError(f"unknown twig cache stage: {stage!r}")
+
+
+def cache_is_current(path: Path) -> bool:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(raw, dict) and raw.get(CACHE_VERSION_KEY) == CACHE_VERSION
 
 
 def load_cache(path: Path) -> dict[tuple[str, str], list[str]]:
@@ -255,28 +289,63 @@ def load_cache(path: Path) -> dict[tuple[str, str], list[str]]:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return {}
+    if not isinstance(raw, dict) or raw.get(CACHE_VERSION_KEY) != CACHE_VERSION:
+        return {}
     out: dict[tuple[str, str], list[str]] = {}
-    if isinstance(raw, dict):
-        for stage, mapping in raw.items():
-            if not isinstance(mapping, dict):
-                continue
-            for attr, templates in mapping.items():
-                if isinstance(templates, list):
-                    out[(str(stage), str(attr))] = [str(t) for t in templates]
+    for stage, mapping in raw.items():
+        if stage == CACHE_VERSION_KEY or not isinstance(mapping, dict):
+            continue
+        for attr, templates in mapping.items():
+            if isinstance(templates, list):
+                out[(str(stage), str(attr))] = [str(t) for t in templates]
     return out
 
 
 def save_cache(path: Path, data: dict[tuple[str, str], list[str]]) -> None:
-    payload: dict[str, dict[str, list[str]]] = {}
+    payload: dict[str, object] = {CACHE_VERSION_KEY: CACHE_VERSION}
+    grouped: dict[str, dict[str, list[str]]] = {}
     for (stage, attr), templates in data.items():
-        payload.setdefault(stage, {})[attr] = templates
+        grouped.setdefault(stage, {})[attr] = templates
+    payload.update(grouped)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        tmp = path.with_name(f"{path.name}.tmp")
+        tmp.write_text(
             json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
         )
+        tmp.replace(path)
     except OSError as exc:
         print(f"[WARN] cannot write twig cache {path}: {exc}")
+
+
+_cache_locks_guard = threading.Lock()
+_cache_locks: dict[str, threading.Lock] = {}
+
+
+def _cache_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _cache_locks_guard:
+        lock = _cache_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _cache_locks[key] = lock
+        return lock
+
+
+def update_cache(path: Path, updates: dict[tuple[str, str], list[str]]) -> None:
+    """Merge updates into a shared cache file under a per-file lock."""
+    if not updates:
+        return
+    with _cache_lock(path):
+        merged = load_cache(path)
+        merged.update(updates)
+        save_cache(path, merged)
+
+
+def clear_cache(path: Path) -> None:
+    """Reset a cache file to an empty current-version payload under its lock."""
+    with _cache_lock(path):
+        save_cache(path, {})
 
 
 # ---------------------------------------------------------------------------
@@ -483,12 +552,18 @@ def apply_one(
     opts: PipelineOptions,
     auth_file: Path,
     cancel_event: threading.Event | None = None,
+    *,
+    refreshed_sites: set[str] | None = None,
 ) -> None:
     """
     Enrich a single ChannelResult in place.
 
     Never raises: any failure leaves the result untouched so the channel still
     produces a normal report.
+
+    `refreshed_sites`, when supplied by the caller, is shared across calls in
+    one run so --refresh clears each site's intermediate cache only once and
+    later channels reuse the freshly fetched templates.
     """
     if result.error is not None or not result.rows:
         return
@@ -509,25 +584,65 @@ def apply_one(
         if not targets:
             return
 
+        sel = result.selection
         wanted = {t.key for t in targets}
-        cache = cache_path(opts.twig_cache_dir, result.selection.channel_id)
-        cached = {} if opts.refresh else load_cache(cache)
+        inter_path = intermediate_cache_path(opts.twig_cache_dir, sel.site_id)
+        export_path = export_cache_path(opts.twig_cache_dir, sel.channel_id)
+        inter_targets = [t for t in targets if t.stage == STAGE_INTERMEDIATE]
+
+        inter_cache: dict[tuple[str, str], list[str]] = {}
+        if inter_targets:
+            refresh_site = opts.refresh and (
+                refreshed_sites is None or sel.site_id not in refreshed_sites
+            )
+            if refresh_site:
+                if refreshed_sites is not None:
+                    refreshed_sites.add(sel.site_id)
+                    clear_cache(inter_path)
+            else:
+                inter_cache = load_cache(inter_path)
+
+        export_cache = {} if opts.refresh else load_cache(export_path)
+
+        cached: dict[tuple[str, str], list[str]] = {}
+        cached.update(
+            {k: v for k, v in inter_cache.items() if k[0] == STAGE_INTERMEDIATE}
+        )
+        cached.update(
+            {k: v for k, v in export_cache.items() if k[0] == STAGE_EXPORT}
+        )
         templates = {k: v for k, v in cached.items() if k in wanted}
 
         missing = [t for t in targets if t.key not in templates]
         if missing:
             fetched = fetch_all(
                 missing,
-                result.selection.site_id,
-                result.selection.channel_id,
+                sel.site_id,
+                sel.channel_id,
                 auth_file,
                 cancel_event=cancel_event,
             )
-            if fetched:
-                templates.update(fetched)
-                merged = dict(cached)
-                merged.update(fetched)
-                save_cache(cache, merged)
+            usable: dict[tuple[str, str], list[str]] = {}
+            for key, values in fetched.items():
+                if values:
+                    usable[key] = values
+                else:
+                    print(
+                        f"[WARN] twig {key[0]}/{key[1]}: no template content "
+                        f"parsed; not cached"
+                    )
+            if usable:
+                templates.update(usable)
+                inter_updates = {
+                    k: v for k, v in usable.items() if k[0] == STAGE_INTERMEDIATE
+                }
+                export_updates = {
+                    k: v for k, v in usable.items() if k[0] == STAGE_EXPORT
+                }
+                if inter_updates:
+                    update_cache(inter_path, inter_updates)
+                if export_updates:
+                    update_cache(export_path, export_updates)
 
         if not templates:
             return

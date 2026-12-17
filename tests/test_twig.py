@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -215,17 +216,46 @@ class TwigCacheTests(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
 
     def test_cache_roundtrip_and_corrupt_file(self) -> None:
-        path = twig.cache_path(self.tmp, "600")
-        data = {
-            ("intermediate", "Inter"): ["Text Template {{ Imp }}"],
-            ("export", "Exp"): ["{{ Inter }}"],
-        }
-        twig.save_cache(path, data)
-        self.assertEqual(twig.load_cache(path), data)
+        inter = twig.cache_path(self.tmp, "intermediate", "100")
+        export = twig.cache_path(self.tmp, "export", "600")
+        self.assertEqual(inter, self.tmp / "intermediate" / "site_100.json")
+        self.assertEqual(export, self.tmp / "export" / "600.json")
 
-        path.write_text("not json", encoding="utf-8")
-        self.assertEqual(twig.load_cache(path), {})
+        inter_data = {
+            ("intermediate", "Inter"): ["Text Template {{ Imp }}"],
+        }
+        export_data = {("export", "Exp"): ["{{ Inter }}"]}
+        twig.save_cache(inter, inter_data)
+        twig.save_cache(export, export_data)
+        self.assertTrue(twig.cache_is_current(inter))
+        self.assertEqual(twig.load_cache(inter), inter_data)
+        self.assertEqual(twig.load_cache(export), export_data)
+
+        inter.write_text("not json", encoding="utf-8")
+        self.assertEqual(twig.load_cache(inter), {})
         self.assertEqual(twig.load_cache(self.tmp / "missing.json"), {})
+
+    def test_old_unversioned_cache_is_ignored(self) -> None:
+        path = twig.intermediate_cache_path(self.tmp, "100")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"intermediate": {"Inter": ["{{ Imp }}"]}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(twig.cache_is_current(path))
+        self.assertEqual(twig.load_cache(path), {})
+
+    def test_update_cache_merges_entries(self) -> None:
+        path = twig.intermediate_cache_path(self.tmp, "100")
+        twig.update_cache(path, {("intermediate", "A"): ["one"]})
+        twig.update_cache(path, {("intermediate", "B"): ["two"]})
+        self.assertEqual(
+            twig.load_cache(path),
+            {
+                ("intermediate", "A"): ["one"],
+                ("intermediate", "B"): ["two"],
+            },
+        )
 
 
 class TwigApplyTests(unittest.TestCase):
@@ -238,8 +268,8 @@ class TwigApplyTests(unittest.TestCase):
     def _opts(self, **kwargs) -> PipelineOptions:
         return PipelineOptions(out_dir=self.tmp, **kwargs)
 
-    def _result(self, rows) -> ChannelResult:
-        return ChannelResult(selection=self.sel, rows=[list(r) for r in rows])
+    def _result(self, rows, sel=None) -> ChannelResult:
+        return ChannelResult(selection=sel or self.sel, rows=[list(r) for r in rows])
 
     def _page_html(self) -> str:
         return (
@@ -270,8 +300,12 @@ class TwigApplyTests(unittest.TestCase):
             ["Imp", "Text Template {{ Imp }}", "Inter2", "Main Source"],
         )
         self.assertEqual(result.twig_rows, {2})
-        cache = twig.cache_path(self._opts().twig_cache_dir, "600")
+        cache = twig.intermediate_cache_path(self._opts().twig_cache_dir, "100")
         self.assertTrue(cache.exists())
+        self.assertEqual(
+            twig.load_cache(cache),
+            {("intermediate", "Inter2"): ["{{ Imp }}"]},
+        )
 
     def test_apply_one_uses_cache_unless_refresh(self) -> None:
         rows = [
@@ -308,6 +342,178 @@ class TwigApplyTests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual(refreshed.twig_rows, {2})
 
+    def test_same_site_other_channel_reuses_intermediate_cache(self) -> None:
+        rows = [
+            ["Imp", "Rule", "Inter1", "Main Source"],
+            ["Foo", "Text Template {{ Imp }}", "Inter2", "Other Source"],
+        ]
+        first = self._result(rows)
+        with mock.patch.object(
+            twig.focus,
+            "fetch_pages",
+            side_effect=lambda targets, *a, **k: [
+                focus.FocusPage(t, html=self._page_html()) for t in targets
+            ],
+        ) as fetch:
+            twig.apply_one(first, self._opts(), self.auth)
+        self.assertEqual(fetch.call_count, 1)
+
+        other = self._result(rows, make_selection("601", site_id="100"))
+        with mock.patch.object(
+            twig.focus,
+            "fetch_pages",
+            side_effect=AssertionError("site intermediate cache should be reused"),
+        ):
+            twig.apply_one(other, self._opts(), self.auth)
+        self.assertEqual(other.twig_rows, {2})
+        self.assertEqual(other.rows[2][0], "Imp")
+
+    def test_different_site_does_not_reuse_intermediate_cache(self) -> None:
+        rows = [
+            ["Imp", "Rule", "Inter1", "Main Source"],
+            ["Foo", "Text Template {{ Imp }}", "Inter2", "Other Source"],
+        ]
+        first = self._result(rows)
+        with mock.patch.object(
+            twig.focus,
+            "fetch_pages",
+            side_effect=lambda targets, *a, **k: [
+                focus.FocusPage(t, html=self._page_html()) for t in targets
+            ],
+        ):
+            twig.apply_one(first, self._opts(), self.auth)
+
+        other = self._result(rows, make_selection("602", site_id="200"))
+        with mock.patch.object(
+            twig.focus,
+            "fetch_pages",
+            side_effect=lambda targets, *a, **k: [
+                focus.FocusPage(t, html=self._page_html()) for t in targets
+            ],
+        ) as fetch:
+            twig.apply_one(other, self._opts(), self.auth)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertTrue(
+            twig.intermediate_cache_path(
+                self._opts().twig_cache_dir, "200"
+            ).exists()
+        )
+
+    def test_export_cache_is_per_channel(self) -> None:
+        overview = self.tmp / "overview.html"
+        overview.write_text(
+            '<a href="/index/slimedit/site/100/channel/600'
+            '/ef/c%3A77/focus/export" title="Exp">x</a>',
+            encoding="utf-8",
+        )
+        rows = [
+            ["Imp", "Rule", "Inter", "Old export rule", "ExpOther", "Src1"],
+            [
+                "Foo",
+                "Rule2",
+                "Inter",
+                "Text Template {{ Inter }}",
+                "Exp",
+                "Other Source",
+            ],
+        ]
+        page = '<html><textarea name="template">{{ Inter }}</textarea></html>'
+
+        def run_channel(channel_id: str):
+            sel = make_selection(channel_id, site_id="100")
+            result = self._result(rows, sel)
+            result.html_path = overview
+            with mock.patch.object(
+                twig.focus,
+                "fetch_pages",
+                side_effect=lambda targets, *a, **k: [
+                    focus.FocusPage(t, html=page) for t in targets
+                ],
+            ) as fetch:
+                twig.apply_one(result, self._opts(), self.auth)
+            return result, fetch
+
+        first, fetch1 = run_channel("600")
+        self.assertEqual(fetch1.call_count, 1)
+        self.assertTrue(
+            twig.export_cache_path(self._opts().twig_cache_dir, "600").exists()
+        )
+        self.assertFalse(
+            twig.intermediate_cache_path(
+                self._opts().twig_cache_dir, "100"
+            ).exists()
+        )
+
+        second, fetch2 = run_channel("601")
+        self.assertEqual(fetch2.call_count, 1)
+        self.assertEqual(second.twig_rows, {2})
+        self.assertEqual(second.rows[2][0], "Imp")
+        self.assertTrue(
+            twig.export_cache_path(self._opts().twig_cache_dir, "601").exists()
+        )
+
+    def test_refresh_once_per_site_with_shared_state(self) -> None:
+        rows = [
+            ["Imp", "Rule", "Inter1", "Main Source"],
+            ["Foo", "Text Template {{ Imp }}", "Inter2", "Other Source"],
+        ]
+        opts = self._opts(refresh=True)
+        inter_path = twig.intermediate_cache_path(opts.twig_cache_dir, "100")
+        twig.save_cache(inter_path, {("intermediate", "Inter2"): ["{{ Stale }}"]})
+
+        sites: set[str] = set()
+        first = self._result(rows)
+        with mock.patch.object(
+            twig.focus,
+            "fetch_pages",
+            side_effect=lambda targets, *a, **k: [
+                focus.FocusPage(t, html=self._page_html()) for t in targets
+            ],
+        ) as fetch:
+            twig.apply_one(
+                first, opts, self.auth, refreshed_sites=sites
+            )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertIn("100", sites)
+        self.assertEqual(
+            twig.load_cache(inter_path),
+            {("intermediate", "Inter2"): ["{{ Imp }}"]},
+        )
+
+        second = self._result(rows, make_selection("601", site_id="100"))
+        with mock.patch.object(
+            twig.focus,
+            "fetch_pages",
+            side_effect=AssertionError("site should refresh only once per run"),
+        ):
+            twig.apply_one(
+                second, opts, self.auth, refreshed_sites=sites
+            )
+        self.assertEqual(second.twig_rows, {2})
+
+    def test_empty_template_result_is_not_cached(self) -> None:
+        rows = [["Imp", "Text Template {{ Imp }}", "Inter", "Main Source"]]
+        result = self._result(rows)
+        page = '<html><textarea name="template"></textarea></html>'
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with mock.patch.object(
+                twig.focus,
+                "fetch_pages",
+                side_effect=lambda targets, *a, **k: [
+                    focus.FocusPage(t, html=page) for t in targets
+                ],
+            ) as fetch:
+                twig.apply_one(result, self._opts(), self.auth)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(result.rows, rows)
+        self.assertEqual(result.twig_rows, set())
+        self.assertIn("not cached", out.getvalue())
+        self.assertFalse(
+            twig.intermediate_cache_path(
+                self._opts().twig_cache_dir, "100"
+            ).exists()
+        )
+
     def test_apply_one_page_error_leaves_rows_and_does_not_cache(self) -> None:
         rows = [["Imp", "Text Template {{ Imp }}", "Inter", "Main Source"]]
         result = self._result(rows)
@@ -321,7 +527,7 @@ class TwigApplyTests(unittest.TestCase):
 
         self.assertEqual(result.rows, rows)
         self.assertEqual(result.twig_rows, set())
-        cache = twig.cache_path(self._opts().twig_cache_dir, "600")
+        cache = twig.intermediate_cache_path(self._opts().twig_cache_dir, "100")
         self.assertFalse(cache.exists())
 
     def test_apply_one_never_raises(self) -> None:

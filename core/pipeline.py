@@ -213,13 +213,20 @@ def _run_twig(
     the parser, so report generation is unaffected.
     """
     auth_file = DEFAULT_AUTH_FILE
+    refreshed_sites: set[str] = set()
     for sel in selections:
         if _is_cancelled(cancel_event):
             return
         res = results_by_cid[sel.channel_id]
         if res.error is not None or not res.rows:
             continue
-        twig.apply_one(res, opts, auth_file, cancel_event)
+        twig.apply_one(
+            res,
+            opts,
+            auth_file,
+            cancel_event,
+            refreshed_sites=refreshed_sites,
+        )
 
 
 def _run_rulebox(

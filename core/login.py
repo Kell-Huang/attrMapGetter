@@ -4,13 +4,14 @@ Browserless Productsup (Keycloak) login flow.
 Drives the Keycloak login forms with plain HTTP requests and writes the
 resulting cookies to a Playwright-compatible storage_state JSON file.
 
-The flow is a small state machine so that both the CLI (`login_demo.py`)
-and the GUI (`ui/gui.py`) can drive it without launching a browser:
+The flow is a small state machine so that the GUI (`ui/gui.py`) can
+drive it without launching a browser:
 
     flow = LoginFlow(out=Path("pu_auth.json"), email="me@example.com")
     step = flow.start()
     while step.kind not in ("done", "error"):
-        # step.kind: "username" | "password" | "otp" | "select"
+        # step.kind: "username" | "password" | "password_reset" |
+        #            "otp" | "select"
         step = flow.submit(answer)
 
 `LoginStep.error` is non-empty when a submission was rejected and the
@@ -57,7 +58,7 @@ MAX_STEPS = int(section("login")["max_steps"])
 class LoginStep:
     """What the caller has to do next."""
 
-    kind: str  # username | password | otp | select | done | error
+    kind: str  # username | password | password_reset | otp | select | done | error
     prompt: str = ""
     options: tuple[str, ...] = ()
     error: str = ""
@@ -81,6 +82,7 @@ class FormParser(HTMLParser):
         self.forms: list[dict[str, Any]] = []
         self.links: list[dict[str, str]] = []
         self._cur: dict[str, Any] | None = None
+        self._button: dict[str, Any] | None = None
         self._in_title = False
         self._title_parts: list[str] = []
         self._link: dict[str, str] | None = None
@@ -135,29 +137,32 @@ class FormParser(HTMLParser):
             )
         elif tag == "button":
             btype = (a.get("type") or "submit").lower()
-            self._cur["buttons"].append(
-                {
-                    "tag": "button",
-                    "type": btype,
-                    "name": a.get("name", ""),
-                    "value": html.unescape(a.get("value", "")),
-                    "checked": False,
-                    "disabled": "disabled" in a,
-                    "text": "",
-                }
-            )
+            button = {
+                "tag": "button",
+                "type": btype,
+                "name": a.get("name", ""),
+                "value": html.unescape(a.get("value", "")),
+                "checked": False,
+                "disabled": "disabled" in a,
+                "text": "",
+            }
+            self._cur["buttons"].append(button)
+            self._button = button
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self._title_parts.append(data)
         if self._link is not None:
             self._link["text"] += data
-        if self._cur is not None and self._cur["buttons"]:
-            self._cur["buttons"][-1]["text"] += data
+        if self._button is not None:
+            self._button["text"] += data
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "form":
             self._cur = None
+            self._button = None
+        elif tag == "button":
+            self._button = None
         elif tag == "title":
             self._in_title = False
         elif tag == "a":
@@ -197,15 +202,72 @@ def _visible_input(form: dict[str, Any], name: str) -> dict[str, Any] | None:
     return None
 
 
+def _visible_password_names(form: dict[str, Any] | None) -> list[str]:
+    """Names of enabled visible password inputs, in document order."""
+    if not form:
+        return []
+    names: list[str] = []
+    for inp in form.get("inputs", []):
+        if inp.get("type") != "password" or inp.get("disabled"):
+            continue
+        name = inp.get("name")
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _is_password_reset_form(form: dict[str, Any] | None) -> bool:
+    """True for Keycloak's update/reset-password form.
+
+    Keycloak's required action ``UPDATE_PASSWORD`` renders ``password-new``
+    and ``password-confirm`` inputs (some themes use ``password`` plus
+    ``password-confirm``).  It is not the login-password form and must not
+    be classified as one, otherwise submitting the login password leaves
+    the new-password fields empty and Keycloak replies "Please specify
+    password." (or the form is mistaken for a method chooser).
+    """
+    names = set(_visible_password_names(form))
+    if not names:
+        return False
+    return bool(names & {"password-new", "password-confirm"}) or len(names) >= 2
+
+
+def _password_reset_targets(form: dict[str, Any] | None) -> list[str]:
+    """Pick the new-password fields to fill on a password-reset form."""
+    names = _visible_password_names(form)
+    new_fields = [
+        name
+        for name in names
+        if name in ("password-new", "password-confirm")
+        or "new" in name.lower()
+        or "confirm" in name.lower()
+    ]
+    if not new_fields:
+        return names
+    has_new_name = any(
+        name == "password-new" or "new" in name.lower() for name in new_fields
+    )
+    # Legacy theme: "password" + "password-confirm" (no "password-new").
+    # Both fields are the new password; if "password-new" is present,
+    # "password" is the current password and must stay untouched.
+    if not has_new_name and "password" in names and "password" not in new_fields:
+        new_fields.append("password")
+    selected = set(new_fields)
+    return [name for name in names if name in selected]
+
+
 def classify_page(parsed: FormParser) -> tuple[str, dict[str, Any] | None]:
     """
     Return (kind, form):
-        kind = "authed" | "password" | "otp" | "username" | "select" | "unknown"
+        kind = "authed" | "password" | "password_reset" | "otp" |
+               "username" | "select" | "unknown"
     """
     candidates: list[tuple[int, dict[str, Any]]] = []
     for form in parsed.forms:
         score = 0
-        if _visible_input(form, "password"):
+        if _is_password_reset_form(form):
+            score = 110
+        elif _visible_input(form, "password"):
             score = 100
         elif any(_visible_input(form, n) for n in ("otp", "totp", "code", "pin")):
             score = 90
@@ -217,6 +279,8 @@ def classify_page(parsed: FormParser) -> tuple[str, dict[str, Any] | None]:
     if candidates:
         candidates.sort(key=lambda item: item[0], reverse=True)
         form = candidates[0][1]
+        if _is_password_reset_form(form):
+            return "password_reset", form
         if _visible_input(form, "password"):
             return "password", form
         if any(_visible_input(form, n) for n in ("otp", "totp", "code", "pin")):
@@ -316,13 +380,13 @@ def _choice_options(parsed: FormParser) -> list[tuple[str, dict[str, Any], dict[
     options: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for form in parsed.forms:
         for item in form["inputs"] + form["buttons"]:
-            if item.get("type") in ("submit", "button") and item.get("name"):
-                label = (
-                    item.get("text")
-                    or item.get("value")
-                    or item.get("name")
-                    or "?"
-                )
+            if (
+                item.get("type") in ("submit", "button")
+                and item.get("name")
+                and not item.get("disabled")
+            ):
+                label = re.sub(r"\s+", " ", item.get("text") or "").strip()
+                label = label or item.get("value") or item.get("name") or "?"
                 options.append((label, form, item))
     return options
 
@@ -331,7 +395,7 @@ def _preferred_option(
     options: list[tuple[str, dict[str, Any], dict[str, Any]]],
 ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
     for option in options:
-        if re.search(r"authenticator|otp|totp|one[- ]time|code|验证", option[0], re.I):
+        if re.search(r"authenticator|otp|totp|one[- ]time|code", option[0], re.I):
             return option
     return None
 
@@ -384,7 +448,7 @@ class LoginFlow:
 
     def start(self) -> LoginStep:
         if self._started:
-            return self._fail("登录流程已启动。")
+            return self._fail("Login flow has already started.")
         self._started = True
         try:
             resp = request_with_retry(
@@ -396,12 +460,12 @@ class LoginFlow:
                 timeout=self.timeout,
             )
         except requests.RequestException as exc:
-            return self._fail(f"网络请求失败: {type(exc).__name__}: {exc}")
+            return self._fail(f"Network request failed: {type(exc).__name__}: {exc}")
         return self._advance(resp)
 
     def submit(self, value: str) -> LoginStep:
         if self._pending is None:
-            return self._fail("当前没有等待提交的登录步骤。")
+            return self._fail("There is no pending login step to submit.")
         kind = self._pending["kind"]
         form = self._pending["form"]
         where = self._pending["where"]
@@ -413,7 +477,7 @@ class LoginFlow:
             return LoginStep(
                 kind=kind,
                 prompt=self._prompt_for(kind),
-                error="请输入内容。",
+                error="Please enter a value.",
                 title=self._pending.get("title", ""),
                 url=where,
                 needs_email=bool(self._pending.get("needs_email")),
@@ -426,6 +490,11 @@ class LoginFlow:
             overrides = {"password": value}
             if form and _visible_input(form, "username") and self.email:
                 overrides["username"] = self.email
+        elif kind == "password_reset":
+            targets = _password_reset_targets(form)
+            if not targets:
+                return self._fail("New password input was not found.")
+            overrides = {name: value for name in targets}
         else:  # otp
             otp_name = next(
                 (
@@ -436,7 +505,7 @@ class LoginFlow:
                 None,
             )
             if otp_name is None:
-                return self._fail("未找到验证码输入框。")
+                return self._fail("Authenticator code input was not found.")
             overrides = {otp_name: value}
 
         data = build_form_data(form, overrides, self.remember)
@@ -451,9 +520,10 @@ class LoginFlow:
     def _prompt_for(kind: str) -> str:
         return {
             "username": "Email",
-            "password": "密码",
-            "otp": "Authenticator 验证码",
-            "select": "选择验证方式",
+            "password": "Password",
+            "password_reset": "New password",
+            "otp": "Authenticator code",
+            "select": "Choose verification method",
         }.get(kind, "")
 
     def _fail(self, message: str) -> LoginStep:
@@ -479,7 +549,7 @@ class LoginFlow:
         if form is None or not form.get("action"):
             if self._pending and self._pending.get("raw_html"):
                 self._dump_debug(self._pending["raw_html"])
-            return self._fail("登录表单缺少 action。")
+            return self._fail("Login form is missing an action URL.")
         action = urljoin(page_url or where or self.url, html.unescape(form["action"]))
         try:
             return request_with_retry(
@@ -494,12 +564,12 @@ class LoginFlow:
                 allow_redirects=allow_redirects,
             )
         except requests.RequestException as exc:
-            return self._fail(f"提交失败: {type(exc).__name__}: {exc}")
+            return self._fail(f"Submit failed: {type(exc).__name__}: {exc}")
 
     def _advance(self, resp: requests.Response, submitted_kind: str | None = None) -> LoginStep:
         self._steps += 1
         if self._steps > MAX_STEPS:
-            return self._fail("登录步骤过多，已中止。")
+            return self._fail("Too many login steps; aborted.")
 
         if _is_authed_response(resp):
             return self._finish()
@@ -510,22 +580,25 @@ class LoginFlow:
         err = extract_error(resp.text) if submitted_kind else ""
         message = err
         if submitted_kind and kind == submitted_kind and kind != "select" and not message:
-            message = f"仍停留在 {kind} 步骤，请重试。"
+            if kind == "password_reset":
+                message = "New password was not accepted; please try again."
+            else:
+                message = f"Still on the {kind} step; please try again."
 
         if kind == "unknown":
             self._dump_debug(resp.text)
-            detail = f"未识别的登录页面: {where}"
+            detail = f"Unrecognized login page: {where}"
             if parsed.title:
-                detail += f"，标题: {parsed.title}"
+                detail += f", title: {parsed.title}"
             if err:
-                detail += f"，提示: {err}"
+                detail += f", message: {err}"
             return self._fail(detail)
 
         if kind == "select":
             options = _choice_options(parsed)
             if not options:
                 self._dump_debug(resp.text)
-                return self._fail("未识别的登录步骤：没有可用的选择项。")
+                return self._fail("Unrecognized login step: no selectable options.")
             preferred = _preferred_option(options)
             if preferred is not None:
                 resp2 = self._submit_choice(preferred, resp.url, where)
@@ -596,7 +669,7 @@ class LoginFlow:
                 kind="select",
                 prompt=self._prompt_for("select"),
                 options=tuple(o[0] for o in options),
-                error="无效选择，请输入序号。",
+                error="Invalid choice; please enter a number.",
                 title=pending.get("title", ""),
                 url=pending.get("url", ""),
             )
@@ -646,7 +719,7 @@ class LoginFlow:
                 allow_redirects=True,
             )
         except requests.RequestException as exc:
-            return self._fail(f"提交选择失败: {type(exc).__name__}: {exc}")
+            return self._fail(f"Choice submission failed: {type(exc).__name__}: {exc}")
 
     def _finish(self) -> LoginStep:
         try:
@@ -659,32 +732,32 @@ class LoginFlow:
                 timeout=self.timeout,
             )
         except requests.RequestException as exc:
-            return self._fail(f"验证请求失败: {type(exc).__name__}: {exc}")
+            return self._fail(f"Verification request failed: {type(exc).__name__}: {exc}")
 
         if not _is_authed_response(verify):
             self._dump_debug(verify.text)
             return self._fail(
-                f"仍未通过认证: {verify.status_code} {verify.url.split('?')[0]}"
+                f"Not authenticated yet: {verify.status_code} {verify.url.split('?')[0]}"
             )
 
         missing = [m for m in MARKERS if m not in verify.text]
         if missing:
             self._dump_debug(verify.text)
             return self._fail(
-                f"页面已打开但缺少登录后内容标记: {', '.join(missing)}"
+                f"Page loaded but missing post-login markers: {', '.join(missing)}"
             )
 
         state = build_storage_state(self._session)
         try:
             _atomic_write_json(self.out, state)
         except OSError as exc:
-            return self._fail(f"写入 {self.out} 失败: {exc}")
+            return self._fail(f"Failed to write {self.out}: {exc}")
 
         cookies = tuple(state["cookies"])
         message = (
-            f"验证成功（{verify.status_code}，"
-            f"{len(verify.content) / 1024:.0f} KB），已写入 {self.out}"
-            f"（{len(cookies)} 个 cookie）"
+            f"Authenticated successfully ({verify.status_code}, "
+            f"{len(verify.content) / 1024:.0f} KB), saved to {self.out} "
+            f"({len(cookies)} cookie(s))"
         )
         self._pending = None
         return LoginStep(kind="done", message=message, cookies=cookies)
@@ -736,8 +809,8 @@ def cookie_expiry_text(cookie: dict[str, Any]) -> str:
     exp = cookie.get("expires", -1)
     if isinstance(exp, (int, float)) and exp > 0:
         left = max(0, int((exp - time.time()) / 60))
-        return f"{left} 分钟后过期"
-    return "会话 cookie"
+        return f"Expires in {left} minute(s)"
+    return "Session cookie"
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:

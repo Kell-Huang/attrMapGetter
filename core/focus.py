@@ -7,15 +7,16 @@ the requests.Session setup, focus URL routing, polite pacing/retry behaviour
 and the reusable connection pool so the two features share one implementation.
 
 No browser is launched; cookies come from pu_auth.json written by the
-browserless login flow (core.login / login_demo.py).
+browserless login flow (`core.login`, triggered from the GUI Login button).
 
 Speed without bursting:
     * A persistent per-thread-safe Session pool keeps HTTP keep-alive
       connections warm across channels (a fresh TLS connection to Productsup
       costs several seconds, while reusing one is ~2s per page).
-    * A process-wide RequestGate spaces request starts by
-      ``focus_min_interval`` seconds, so raising ``focus_workers`` increases
-      concurrency without turning into a burst.
+    * A process-wide RequestGate randomizes spacing between request starts
+      within ``focus_min_interval``..``focus_max_interval`` and inserts a
+      random cooldown after every batch of requests, avoiding a fixed
+      cadence or burst even with several workers.
     * 429 / 503 responses honour Retry-After and block every worker for the
       cooldown, so the server's rate limiter is respected.
 """
@@ -23,6 +24,7 @@ Speed without bursting:
 from __future__ import annotations
 
 import json
+import random
 import re
 import threading
 import time
@@ -33,6 +35,7 @@ from urllib.parse import quote
 
 import requests
 
+from .http_retry import jitter_seconds
 from .settings import section
 
 # ---------------------------------------------------------------------------
@@ -58,7 +61,15 @@ FOCUS_INTERMEDIATE = FOCUS_HOST + str(_endpoints["focus_intermediate"])
 FOCUS_EXPORT = FOCUS_HOST + str(_endpoints["focus_export"])
 
 WORKERS = int(_http["focus_workers"])
-MIN_REQUEST_INTERVAL = float(_http["focus_min_interval"])
+MIN_REQUEST_INTERVAL = float(_http.get("focus_min_interval", 0.25))
+MAX_REQUEST_INTERVAL = max(
+    MIN_REQUEST_INTERVAL, float(_http.get("focus_max_interval", MIN_REQUEST_INTERVAL))
+)
+BATCH_PAUSE_EVERY = int(_http.get("focus_batch_pause_every", 30))
+BATCH_PAUSE_MIN = float(_http.get("focus_batch_pause_min", 5.0))
+BATCH_PAUSE_MAX = max(
+    BATCH_PAUSE_MIN, float(_http.get("focus_batch_pause_max", 15.0))
+)
 REQUEST_TIMEOUT = float(_http["request_timeout"])
 MAX_RETRIES = int(_http["focus_max_retries"])
 RETRY_BACKOFF = float(_retry["backoff"])
@@ -211,13 +222,31 @@ class RequestGate:
     """
     Process-wide pacing gate shared by all focus-page requests.
 
-    ``acquire`` guarantees at least ``min_interval`` seconds between request
-    starts across every worker. ``block`` pauses all workers until a cooldown
-    passes (used for 429 / 503 with Retry-After).
+    ``acquire`` spaces request starts across every worker by a random
+    interval in [``min_interval``, ``max_interval``]. After every
+    ``batch_every`` acquisitions it pauses all workers for a random
+    ``batch_pause_min``..``batch_pause_max`` cooldown. ``block`` pauses all
+    workers until a retry/Retry-After cooldown passes.
     """
 
-    def __init__(self, min_interval: float) -> None:
+    def __init__(
+        self,
+        min_interval: float,
+        max_interval: float | None = None,
+        *,
+        batch_every: int = 0,
+        batch_pause_min: float = 0.0,
+        batch_pause_max: float = 0.0,
+        rng: object | None = None,
+    ) -> None:
         self._min_interval = max(0.0, float(min_interval))
+        upper = self._min_interval if max_interval is None else float(max_interval)
+        self._max_interval = max(self._min_interval, upper)
+        self._batch_every = max(0, int(batch_every))
+        self._batch_pause_min = max(0.0, float(batch_pause_min))
+        self._batch_pause_max = max(self._batch_pause_min, float(batch_pause_max))
+        self._rng = rng or random
+        self._acquired = 0
         self._next_start = 0.0
         self._blocked_until = 0.0
         self._cond = threading.Condition()
@@ -225,6 +254,18 @@ class RequestGate:
     @property
     def min_interval(self) -> float:
         return self._min_interval
+
+    def _sample_interval(self) -> float:
+        if self._max_interval > self._min_interval:
+            return self._rng.uniform(self._min_interval, self._max_interval)
+        return self._min_interval
+
+    def _sample_batch_pause(self) -> float:
+        if self._batch_pause_max > self._batch_pause_min:
+            return self._rng.uniform(
+                self._batch_pause_min, self._batch_pause_max
+            )
+        return self._batch_pause_min
 
     def acquire(self, cancel_event: threading.Event | None = None) -> bool:
         """Wait for a request slot; returns False when cancelled."""
@@ -235,7 +276,16 @@ class RequestGate:
                 now = time.monotonic()
                 ready_at = max(self._next_start, self._blocked_until)
                 if now >= ready_at:
-                    self._next_start = now + self._min_interval
+                    self._next_start = now + self._sample_interval()
+                    if self._batch_every:
+                        self._acquired += 1
+                        if self._acquired >= self._batch_every:
+                            self._acquired = 0
+                            pause = self._sample_batch_pause()
+                            if pause > 0:
+                                self._blocked_until = max(
+                                    self._blocked_until, now + pause
+                                )
                     return True
                 wait_for = ready_at - now
             _sleep_interruptibly(wait_for, cancel_event)
@@ -251,7 +301,13 @@ class RequestGate:
             self._cond.notify_all()
 
 
-GATE = RequestGate(MIN_REQUEST_INTERVAL)
+GATE = RequestGate(
+    MIN_REQUEST_INTERVAL,
+    MAX_REQUEST_INTERVAL,
+    batch_every=BATCH_PAUSE_EVERY,
+    batch_pause_min=BATCH_PAUSE_MIN,
+    batch_pause_max=BATCH_PAUSE_MAX,
+)
 
 
 class SessionPool:
@@ -346,6 +402,11 @@ def _get_session_pool(
 # ---------------------------------------------------------------------------
 
 
+def _retry_delay(attempt: int) -> float:
+    base = min(RETRY_BACKOFF * (2 ** attempt), MAX_RETRY_DELAY)
+    return min(jitter_seconds(base), MAX_RETRY_DELAY)
+
+
 def _retry_after_seconds(resp: requests.Response) -> float:
     value = (resp.headers.get("Retry-After") or "").strip()
     if not value:
@@ -384,10 +445,7 @@ def _fetch_one(
         except requests.RequestException as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt < retries:
-                _sleep_interruptibly(
-                    min(RETRY_BACKOFF * (2 ** attempt), MAX_RETRY_DELAY),
-                    cancel_event,
-                )
+                _sleep_interruptibly(_retry_delay(attempt), cancel_event)
             continue
 
         if AUTH_HOST in (resp.url or ""):
@@ -399,10 +457,7 @@ def _fetch_one(
             if "/focus/" not in (resp.url or ""):
                 last_error = "focus route not resolved (redirected to overview)"
                 if attempt < retries:
-                    _sleep_interruptibly(
-                        min(RETRY_BACKOFF * (2 ** attempt), MAX_RETRY_DELAY),
-                        cancel_event,
-                    )
+                    _sleep_interruptibly(_retry_delay(attempt), cancel_event)
                 continue
             return FocusPage(target, html=resp.text)
 
@@ -412,7 +467,7 @@ def _fetch_one(
         if attempt >= retries:
             continue
 
-        backoff = min(RETRY_BACKOFF * (2 ** attempt), MAX_RETRY_DELAY)
+        backoff = _retry_delay(attempt)
         retry_after = _retry_after_seconds(resp)
         if resp.status_code in (429, 503):
             # Back off globally so the other workers do not immediately

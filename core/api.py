@@ -86,7 +86,26 @@ class PuApiClient:
         try:
             data = response.json()
         except ValueError as exc:
-            raise PuHttpError(redact_token(f"Non-JSON response from {url}")) from exc
+            content_type = (
+                (response.headers.get("Content-Type") or "unknown")
+                .split(";")[0]
+                .strip()
+                .lower()
+            )
+            hint = ""
+            if content_type == "text/html":
+                hint = (
+                    "; got an HTML page instead of JSON. Check "
+                    "hosts.api_base_url in config/settings.json "
+                    "(Platform API host, e.g. "
+                    "https://platform-api.productsup.io)"
+                )
+            raise PuHttpError(
+                redact_token(
+                    f"Non-JSON response from {url} "
+                    f"(content-type: {content_type}){hint}"
+                )
+            ) from exc
 
         if not isinstance(data, dict):
             raise PuHttpError(

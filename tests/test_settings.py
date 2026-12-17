@@ -129,6 +129,12 @@ class SettingsTests(unittest.TestCase):
         )
         self.assertNotIn("export_marker", data["validation"])
         self.assertIn("focus_workers", data["http"])
+        self.assertEqual(data["http"]["focus_workers"], 6)
+        self.assertIn("focus_max_interval", data["http"])
+        self.assertIn("focus_batch_pause_every", data["http"])
+        self.assertIn("overview_request_delay_min", data["http"])
+        self.assertIn("overview_request_delay_max", data["http"])
+        self.assertIn("jitter", data["http"]["retry"])
         self.assertIn("rulebox_channel_workers", data["http"])
         self.assertIn("rulebox_summary_prefix", data["report"])
 

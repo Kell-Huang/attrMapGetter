@@ -6,6 +6,7 @@ with exponential backoff. Cancellation is checked between attempts.
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 
@@ -17,6 +18,7 @@ _retry = section("http")["retry"]
 
 DEFAULT_RETRIES = int(_retry["retries"])          # retries after the first attempt
 DEFAULT_BACKOFF = float(_retry["backoff"])        # seconds; doubles per retry
+RETRY_JITTER = float(_retry.get("jitter", 0.2))   # +/- fraction on waits
 MAX_RETRY_DELAY = float(_retry["max_retry_delay"])
 
 RETRY_STATUSES = frozenset(int(code) for code in _retry["statuses"])
@@ -40,6 +42,16 @@ def _sleep_interruptibly(seconds: float, cancel_event: threading.Event | None) -
             return
         time.sleep(min(slice_, seconds - elapsed))
         elapsed += slice_
+
+
+def jitter_seconds(seconds: float, jitter: float | None = None) -> float:
+    """Scale a wait by a random factor in [1-jitter, 1+jitter]."""
+    if seconds <= 0:
+        return 0.0
+    frac = RETRY_JITTER if jitter is None else max(0.0, float(jitter))
+    if frac <= 0:
+        return seconds
+    return seconds * random.uniform(1.0 - frac, 1.0 + frac)
 
 
 def _retry_after_seconds(resp: requests.Response) -> float:
@@ -86,13 +98,18 @@ def request_with_retry(
             last_error = exc
             if attempt >= retries:
                 raise
-            _sleep_interruptibly(backoff * (2 ** attempt), cancel_event)
+            _sleep_interruptibly(
+                jitter_seconds(backoff * (2 ** attempt)), cancel_event
+            )
             continue
 
         if resp.status_code not in retry_statuses or attempt >= retries:
             return resp
 
-        delay = max(backoff * (2 ** attempt), _retry_after_seconds(resp))
+        delay = max(
+            jitter_seconds(backoff * (2 ** attempt)),
+            _retry_after_seconds(resp),
+        )
         try:
             resp.close()
         except Exception:  # noqa: BLE001

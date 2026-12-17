@@ -54,7 +54,8 @@ class HttpRetryTests(unittest.TestCase):
         session = FakeSession(
             [FakeResponse(503), FakeResponse(503), FakeResponse(200)]
         )
-        with mock.patch.object(http_retry, "_sleep_interruptibly") as sleep:
+        with mock.patch.object(http_retry, "RETRY_JITTER", 0.0), \
+                mock.patch.object(http_retry, "_sleep_interruptibly") as sleep:
             resp = http_retry.request_with_retry(
                 session, "GET", "https://example.test/a", retries=2, backoff=0.5
             )
@@ -68,11 +69,29 @@ class HttpRetryTests(unittest.TestCase):
         session = FakeSession(
             [FakeResponse(429, {"Retry-After": "10"}), FakeResponse(200)]
         )
-        with mock.patch.object(http_retry, "_sleep_interruptibly") as sleep:
+        with mock.patch.object(http_retry, "RETRY_JITTER", 0.0), \
+                mock.patch.object(http_retry, "_sleep_interruptibly") as sleep:
             http_retry.request_with_retry(
                 session, "GET", "https://example.test/a", retries=1, backoff=0.5
             )
         self.assertEqual(sleep.call_args_list, [mock.call(10.0, None)])
+
+    def test_jitter_seconds_scales_within_bounds(self) -> None:
+        with mock.patch.object(http_retry.random, "uniform", return_value=1.2) as u:
+            self.assertEqual(http_retry.jitter_seconds(10.0), 12.0)
+        u.assert_called_once_with(0.8, 1.2)
+        self.assertEqual(http_retry.jitter_seconds(0.0), 0.0)
+        self.assertEqual(http_retry.jitter_seconds(5.0, jitter=0.0), 5.0)
+
+    def test_retry_backoff_uses_jitter(self) -> None:
+        session = FakeSession([FakeResponse(503), FakeResponse(200)])
+        with mock.patch.object(http_retry, "RETRY_JITTER", 0.2), \
+                mock.patch.object(http_retry.random, "uniform", return_value=1.2), \
+                mock.patch.object(http_retry, "_sleep_interruptibly") as sleep:
+            http_retry.request_with_retry(
+                session, "GET", "https://example.test/a", retries=1, backoff=0.5
+            )
+        sleep.assert_called_once_with(0.6, None)
 
     def test_retry_after_parser(self) -> None:
         self.assertEqual(

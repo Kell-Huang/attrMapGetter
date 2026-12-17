@@ -74,6 +74,20 @@ class OverviewUrlTests(unittest.TestCase):
                 )
 
 
+class PacingTests(unittest.TestCase):
+    def test_overview_delay_is_randomized_within_configured_range(self) -> None:
+        with mock.patch.object(fetcher, "REQUEST_DELAY_MIN", 0.5), \
+                mock.patch.object(fetcher, "REQUEST_DELAY_MAX", 1.5):
+            values = [fetcher._overview_request_delay() for _ in range(25)]
+        self.assertTrue(all(0.5 <= v <= 1.5 for v in values))
+        self.assertGreater(len(set(values)), 1)
+
+    def test_overview_delay_handles_zero_range(self) -> None:
+        with mock.patch.object(fetcher, "REQUEST_DELAY_MIN", 0.0), \
+                mock.patch.object(fetcher, "REQUEST_DELAY_MAX", 0.0):
+            self.assertEqual(fetcher._overview_request_delay(), 0.0)
+
+
 class FetchOneTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="amg_fetch_"))
@@ -81,7 +95,9 @@ class FetchOneTests(unittest.TestCase):
         self.sel = make_selection("500")
         self.url = overview_url_for(self.sel)
 
-        patcher = mock.patch.object(fetcher, "REQUEST_DELAY", 0.0)
+        patcher = mock.patch.multiple(
+            fetcher, REQUEST_DELAY_MIN=0.0, REQUEST_DELAY_MAX=0.0
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -129,7 +145,9 @@ class FetchOneTests(unittest.TestCase):
         with self.assertRaises(fetcher.FetchError) as ctx:
             self._fetch(session)
         self.assertIn("app shell", str(ctx.exception))
+        self.assertNotIn("credentials.json", str(ctx.exception))
         self.assertIn("hosts.dataflow_base_url", str(ctx.exception))
+        self.assertIn("config/settings.json", str(ctx.exception))
 
     def test_login_redirect_host(self) -> None:
         session = FakeSession(

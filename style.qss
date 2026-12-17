@@ -84,6 +84,18 @@ QPushButton[secondary="true"] {
 }
 QPushButton[secondary="true"]:hover { background-color: #D1D1D6; }
 
+/* Primary action buttons (Start), using the app icon's orange accent */
+QPushButton[primary="true"] {
+    background-color: #FF611E;
+    color: #FFFFFF;
+}
+QPushButton[primary="true"]:hover { background-color: #FF7A42; }
+QPushButton[primary="true"]:pressed { background-color: #E04E12; }
+QPushButton[primary="true"]:disabled {
+    background-color: #FFD9C7;
+    color: #E58A66;
+}
+
 /* Flat buttons (e.g., Expand/Collapse) */
 QPushButton[flat="true"] {
     background-color: transparent;

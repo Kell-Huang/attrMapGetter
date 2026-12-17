@@ -57,6 +57,16 @@ class FocusHelpersTests(unittest.TestCase):
         self.assertIn("User-Agent", session.headers)
 
 
+class _FakeRng:
+    def __init__(self, value: float) -> None:
+        self.value = value
+        self.calls: list[tuple[float, float]] = []
+
+    def uniform(self, a: float, b: float) -> float:
+        self.calls.append((a, b))
+        return self.value
+
+
 class RequestGateTests(unittest.TestCase):
     def test_gate_spaces_acquires(self) -> None:
         gate = focus.RequestGate(0.05)
@@ -85,6 +95,43 @@ class RequestGateTests(unittest.TestCase):
         start = time.monotonic()
         self.assertTrue(gate.acquire())
         self.assertGreaterEqual(time.monotonic() - start, 0.035)
+
+    def test_gate_samples_interval_from_range(self) -> None:
+        rng = _FakeRng(0.3)
+        gate = focus.RequestGate(0.1, 0.4, rng=rng)
+        self.assertEqual(gate._sample_interval(), 0.3)
+        self.assertEqual(rng.calls, [(0.1, 0.4)])
+        fixed = focus.RequestGate(0.5)
+        self.assertEqual(fixed._sample_interval(), 0.5)
+
+    def test_gate_interval_is_randomized_and_bounded(self) -> None:
+        gate = focus.RequestGate(0.01, 0.03)
+        for _ in range(10):
+            value = gate._sample_interval()
+            self.assertGreaterEqual(value, 0.01)
+            self.assertLessEqual(value, 0.03)
+
+    def test_gate_batch_pause_delays_next_acquire(self) -> None:
+        gate = focus.RequestGate(
+            0, batch_every=2, batch_pause_min=0.05, batch_pause_max=0.05
+        )
+        self.assertTrue(gate.acquire())
+        self.assertTrue(gate.acquire())
+        start = time.monotonic()
+        self.assertTrue(gate.acquire())
+        self.assertGreaterEqual(time.monotonic() - start, 0.035)
+
+    def test_gate_batch_pause_samples_range(self) -> None:
+        rng = _FakeRng(7.5)
+        gate = focus.RequestGate(
+            0,
+            batch_every=1,
+            batch_pause_min=5.0,
+            batch_pause_max=10.0,
+            rng=rng,
+        )
+        self.assertTrue(gate.acquire())
+        self.assertEqual(rng.calls, [(5.0, 10.0)])
 
 
 if __name__ == "__main__":

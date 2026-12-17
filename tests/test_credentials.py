@@ -19,7 +19,7 @@ class CredentialsTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
-    def test_valid_credentials_full(self) -> None:
+    def test_valid_credentials_ignores_legacy_host_fields(self) -> None:
         path = self._write(
             {
                 "productsup": {
@@ -31,14 +31,18 @@ class CredentialsTests(unittest.TestCase):
         )
         creds = load_credentials(path)
         self.assertEqual(creds["token"], "client123:secret456")
-        self.assertEqual(creds["base_url"], "https://api.example.test")
-        self.assertEqual(creds["dataflow_base_url"], "https://df.example.test")
+        self.assertEqual(creds["base_url"], models.DEFAULT_API_BASE_URL)
+        self.assertEqual(
+            creds["dataflow_base_url"], models.DATAFLOW_BASE_URL
+        )
 
-    def test_defaults_when_optional_fields_missing_or_empty(self) -> None:
+    def test_hosts_always_come_from_settings(self) -> None:
         for block in (
             {"token": "t"},
             {"token": "t", "base_url": None, "dataflow_base_url": ""},
             {"token": "t", "base_url": "  ", "dataflow_base_url": None},
+            # Legacy fields with unexpected types are ignored too.
+            {"token": "t", "base_url": 5, "dataflow_base_url": []},
         ):
             path = self._write({"productsup": block})
             creds = load_credentials(str(path))
@@ -67,8 +71,6 @@ class CredentialsTests(unittest.TestCase):
             {"productsup": {"token": None}},
             {"productsup": {"token": 123}},
             {"productsup": {"token": "   "}},
-            {"productsup": {"token": "t", "base_url": 5}},
-            {"productsup": {"token": "t", "dataflow_base_url": []}},
         ]
         for payload in cases:
             path = self._write(payload)

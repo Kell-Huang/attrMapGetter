@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -53,6 +54,90 @@ from .worker import PipelineWorker
 APP_TITLE = "attrMapGetter"
 APP_SUBTITLE = "Batch fetch and parse Productsup dataflow attributes"
 APP_VERSION = "v0.1.0"
+APP_USER_MODEL_ID = "Kell.AttrMapGetter"
+
+
+def _app_icon() -> QIcon:
+    """Load the application icon (multi-size ICO plus PNG fallback)."""
+    icon_dir = Path(__file__).resolve().parent / "icons"
+    icon = QIcon()
+    for name in ("app.ico", "app.png"):
+        path = icon_dir / name
+        if path.exists():
+            icon.addFile(str(path))
+    return icon
+
+
+def _build_message_box(
+    parent: QWidget | None,
+    icon: QMessageBox.Icon,
+    title: str,
+    text: str,
+    buttons: QMessageBox.StandardButtons = QMessageBox.Ok,
+    default: QMessageBox.StandardButton = QMessageBox.NoButton,
+) -> QMessageBox:
+    """Create a QMessageBox that explicitly carries the app window icon."""
+    box = QMessageBox(parent)
+    box.setWindowIcon(_app_icon())
+    box.setIcon(icon)
+    box.setWindowTitle(title)
+    box.setText(text)
+    box.setStandardButtons(buttons)
+    if default != QMessageBox.NoButton:
+        box.setDefaultButton(default)
+    return box
+
+
+def _show_message(
+    parent: QWidget | None,
+    icon: QMessageBox.Icon,
+    title: str,
+    text: str,
+    buttons: QMessageBox.StandardButtons = QMessageBox.Ok,
+    default: QMessageBox.StandardButton = QMessageBox.NoButton,
+) -> QMessageBox.StandardButton:
+    box = _build_message_box(parent, icon, title, text, buttons, default)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is None:
+        return QMessageBox.NoButton
+    return box.standardButton(clicked)
+
+
+def _warning(
+    parent: QWidget | None, title: str, text: str
+) -> QMessageBox.StandardButton:
+    return _show_message(parent, QMessageBox.Warning, title, text)
+
+
+def _information(
+    parent: QWidget | None, title: str, text: str
+) -> QMessageBox.StandardButton:
+    return _show_message(parent, QMessageBox.Information, title, text)
+
+
+def _question(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    buttons: QMessageBox.StandardButtons = QMessageBox.Yes | QMessageBox.No,
+    default: QMessageBox.StandardButton = QMessageBox.No,
+) -> QMessageBox.StandardButton:
+    return _show_message(parent, QMessageBox.Question, title, text, buttons, default)
+
+
+def _set_windows_app_user_model_id() -> None:
+    """Give the process its own taskbar identity when run via python.exe."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            APP_USER_MODEL_ID
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _make_card(title: str, icon_name: str = "") -> tuple[QFrame, QVBoxLayout]:
@@ -253,8 +338,10 @@ class LoginDialog(QDialog):
         self._worker = worker
         self._started = False
         self._mode = "login"
+        self._effective_password = ""
         self._worker.step_required.connect(self.show_step)
         self.setWindowTitle("Login to Productsup")
+        self.setWindowIcon(_app_icon())
         self.setModal(True)
         self.setMinimumWidth(420)
 
@@ -311,6 +398,24 @@ class LoginDialog(QDialog):
         otp_form.addRow("Code", self._otp_edit)
         layout.addWidget(self._otp_panel)
 
+        # -- forced password reset panel --------------------------------
+        self._reset_panel = QWidget(self)
+        reset_form = QFormLayout(self._reset_panel)
+        reset_form.setContentsMargins(0, 0, 0, 0)
+        reset_form.setSpacing(8)
+        self._new_password_edit = QLineEdit()
+        self._new_password_edit.setEchoMode(QLineEdit.Password)
+        self._new_password_edit.setPlaceholderText("New password")
+        self._confirm_password_edit = QLineEdit()
+        self._confirm_password_edit.setEchoMode(QLineEdit.Password)
+        self._confirm_password_edit.setPlaceholderText("Confirm new password")
+        self._show_reset_password = QCheckBox("Show new password")
+        self._show_reset_password.toggled.connect(self._on_show_reset_password)
+        reset_form.addRow("New password", self._new_password_edit)
+        reset_form.addRow("Confirm password", self._confirm_password_edit)
+        reset_form.addRow("", self._show_reset_password)
+        layout.addWidget(self._reset_panel)
+
         # -- verification method chooser --------------------------------
         self._select_panel = QWidget(self)
         select_form = QFormLayout(self._select_panel)
@@ -341,6 +446,8 @@ class LoginDialog(QDialog):
         self._email_edit.returnPressed.connect(self._on_primary)
         self._password_edit.returnPressed.connect(self._on_primary)
         self._otp_edit.returnPressed.connect(self._on_primary)
+        self._new_password_edit.returnPressed.connect(self._on_primary)
+        self._confirm_password_edit.returnPressed.connect(self._on_primary)
 
         self._show_panel("login")
         self._status_label.setVisible(False)
@@ -356,6 +463,9 @@ class LoginDialog(QDialog):
     def _clear_secrets(self) -> None:
         self._password_edit.clear()
         self._otp_edit.clear()
+        self._new_password_edit.clear()
+        self._confirm_password_edit.clear()
+        self._effective_password = ""
 
     def persist_credentials(self, fallback_email: str = "") -> tuple[bool, str]:
         """Save or clear the saved login according to the checkbox state."""
@@ -364,7 +474,9 @@ class LoginDialog(QDialog):
             or self._email_edit.text().strip()
             or fallback_email
         )
-        password = self._password_edit.text()
+        # After a forced password reset the login password field still holds
+        # the old password; prefer the latest password the user submitted.
+        password = self._effective_password or self._password_edit.text()
         try:
             if self._remember_password_check.isChecked() and secret_store.is_supported():
                 if email and password:
@@ -410,6 +522,17 @@ class LoginDialog(QDialog):
             self._primary_btn.setText("Verify")
             self._otp_edit.clear()
             self._otp_edit.setFocus()
+        elif step.kind == "password_reset":
+            self._show_panel("password_reset")
+            self._heading.setText("Reset password")
+            self._hint.setText(
+                "The platform requires you to set a new password before "
+                "continuing. Enter the new password twice."
+            )
+            self._primary_btn.setText("Save password")
+            self._new_password_edit.clear()
+            self._confirm_password_edit.clear()
+            self._new_password_edit.setFocus()
         elif step.kind == "select":
             self._show_panel("select")
             self._heading.setText("Choose verification method")
@@ -425,12 +548,18 @@ class LoginDialog(QDialog):
         self._mode = mode
         self._login_panel.setVisible(mode == "login")
         self._otp_panel.setVisible(mode == "otp")
+        self._reset_panel.setVisible(mode == "password_reset")
         self._select_panel.setVisible(mode == "select")
 
     def _on_show_password(self, checked: bool) -> None:
         self._password_edit.setEchoMode(
             QLineEdit.Normal if checked else QLineEdit.Password
         )
+
+    def _on_show_reset_password(self, checked: bool) -> None:
+        mode = QLineEdit.Normal if checked else QLineEdit.Password
+        self._new_password_edit.setEchoMode(mode)
+        self._confirm_password_edit.setEchoMode(mode)
 
     def _set_error(self, message: str) -> None:
         self._error_label.setText(message)
@@ -442,6 +571,9 @@ class LoginDialog(QDialog):
         self._show_password.setEnabled(not busy)
         self._remember_password_check.setEnabled(not busy)
         self._otp_edit.setEnabled(not busy)
+        self._new_password_edit.setEnabled(not busy)
+        self._confirm_password_edit.setEnabled(not busy)
+        self._show_reset_password.setEnabled(not busy)
         self._select_combo.setEnabled(not busy)
         self._primary_btn.setEnabled(not busy)
         if busy:
@@ -466,6 +598,7 @@ class LoginDialog(QDialog):
                 self._set_error("Please enter your password.")
                 self._password_edit.setFocus()
                 return
+            self._effective_password = password
             self._set_busy(True, "Verifying your account ...")
             if not self._started:
                 self._started = True
@@ -481,6 +614,20 @@ class LoginDialog(QDialog):
                 return
             self._set_busy(True, "Verifying code ...")
             self._worker.submit_value(code)
+        elif self._mode == "password_reset":
+            new_password = self._new_password_edit.text()
+            confirm = self._confirm_password_edit.text()
+            if not new_password:
+                self._set_error("Please enter a new password.")
+                self._new_password_edit.setFocus()
+                return
+            if new_password != confirm:
+                self._set_error("The two passwords do not match.")
+                self._confirm_password_edit.setFocus()
+                return
+            self._effective_password = new_password
+            self._set_busy(True, "Saving new password ...")
+            self._worker.submit_value(new_password)
         elif self._mode == "select":
             if self._select_combo.count() == 0:
                 self._set_error("No verification method available.")
@@ -493,6 +640,7 @@ class AttrMapGetterWindow(QMainWindow):
     def __init__(self, opts: PipelineOptions | None = None) -> None:
         super().__init__()
         self.setWindowTitle(APP_TITLE)
+        self.setWindowIcon(_app_icon())
         self.setObjectName("mainWindow")
         self.resize(1280, 800)
 
@@ -597,6 +745,7 @@ class AttrMapGetterWindow(QMainWindow):
         text_box.addWidget(subtitle)
 
         self._start_button = QPushButton("Start")
+        self._start_button.setProperty("primary", True)
         self._start_button.clicked.connect(self._on_start_clicked)
 
         self._login_button = QPushButton("Login")
@@ -789,7 +938,7 @@ class AttrMapGetterWindow(QMainWindow):
         except CredentialsError as exc:
             self._log("ERROR", str(exc))
             self._set_status_value("No credentials", "error")
-            QMessageBox.warning(
+            _warning(
                 self,
                 "Cannot start",
                 "config/credentials.json is missing or invalid.\n\n" f"{exc}",
@@ -1043,7 +1192,7 @@ class AttrMapGetterWindow(QMainWindow):
     def _on_api_failed(self, message: str) -> None:
         self._log("ERROR", message)
         self._set_status_value("API error", "error")
-        QMessageBox.warning(self, "API error", message)
+        _warning(self, "API error", message)
 
     def _release_worker(self, worker: QThread) -> None:
         try:
@@ -1229,7 +1378,7 @@ class AttrMapGetterWindow(QMainWindow):
         was_master_checked = self._rulebox_check.isChecked()
         if not was_master_checked:
             self._rulebox_check.setChecked(True)
-        answer = QMessageBox.question(
+        answer = _question(
             self,
             "May increase processing time",
             "Fetching intermediate-stage ruleboxes may significantly "
@@ -1348,7 +1497,7 @@ class AttrMapGetterWindow(QMainWindow):
                         )
 
         if not selections and not unloaded_projects and not unloaded_sites:
-            QMessageBox.information(
+            _information(
                 self,
                 "No channels",
                 "Please check at least one channel, site, or project first.",
@@ -1443,7 +1592,7 @@ class AttrMapGetterWindow(QMainWindow):
         self._set_status_value("Fetch failed", "error")
         self._start_button.setEnabled(True)
         self._cancel_button.setEnabled(False)
-        QMessageBox.warning(
+        _warning(
             self, "Fetch Error", f"Failed to load channels:\n{error_msg}"
         )
 
@@ -1457,7 +1606,7 @@ class AttrMapGetterWindow(QMainWindow):
             self._start_button.setEnabled(True)
             self._cancel_button.setEnabled(False)
             self._set_status_value("Ready", "ready")
-            QMessageBox.information(
+            _information(
                 self, "No channels", "No channels found to process."
             )
             return
@@ -1513,7 +1662,7 @@ class AttrMapGetterWindow(QMainWindow):
         # and clobber the worker we are about to create.
         if self._login_worker is not None:
             if self._login_worker.isRunning():
-                QMessageBox.information(
+                _information(
                     self,
                     "Login in progress",
                     "A login is already in progress.",
@@ -1563,15 +1712,19 @@ class AttrMapGetterWindow(QMainWindow):
     @staticmethod
     def _drop_login_worker(worker: LoginWorker) -> None:
         """Disconnect every signal from a stale worker."""
-        for signal in (
-            worker.step_required,
-            worker.finished_ok,
-            worker.failed,
-        ):
-            try:
-                signal.disconnect()
-            except (RuntimeError, TypeError):
-                pass
+        with warnings.catch_warnings():
+            # PySide warns when a signal has no connections left; that is
+            # expected for a worker whose dialog was already destroyed.
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for signal in (
+                worker.step_required,
+                worker.finished_ok,
+                worker.failed,
+            ):
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
 
     def _on_login_finished(self, payload) -> None:
         # Do NOT clear self._login_worker here. The worker object stays
@@ -1621,7 +1774,7 @@ class AttrMapGetterWindow(QMainWindow):
         summary = "\n".join(lines)
         QTimer.singleShot(
             0,
-            lambda: QMessageBox.information(self, "Login successful", summary),
+            lambda: _information(self, "Login successful", summary),
         )
 
     def _on_login_failed(self, message: str) -> None:
@@ -1640,7 +1793,7 @@ class AttrMapGetterWindow(QMainWindow):
         if "cancelled" in message.lower():
             return
 
-        QMessageBox.warning(self, "Login failed", message)
+        _warning(self, "Login failed", message)
 
     def _on_cancel_clicked(self) -> None:
         if self._worker is not None:
@@ -1745,7 +1898,7 @@ class AttrMapGetterWindow(QMainWindow):
             and ("403" in r.error or "401" in r.error or "unauthor" in r.error.lower())
         ]
         if auth_failures:
-            answer = QMessageBox.question(
+            answer = _question(
                 self,
                 "Session may have expired",
                 f"{len(auth_failures)} channel(s) failed with a "
@@ -1779,9 +1932,9 @@ class AttrMapGetterWindow(QMainWindow):
                     f"\n\n{failed} channel(s) failed. "
                     f"See {ERRORS_FILENAME} in the root directory."
                 )
-            QMessageBox.information(self, "Reports ready", msg)
+            _information(self, "Reports ready", msg)
         elif failed > 0:
-            QMessageBox.warning(
+            _warning(
                 self,
                 "All channels failed",
                 f"All {failed} channel(s) failed.\n"
@@ -1791,7 +1944,7 @@ class AttrMapGetterWindow(QMainWindow):
     def _on_failed(self, message: str) -> None:
         self._log("ERROR", message)
         self._set_status_value("Failed", "error")
-        QMessageBox.warning(self, "Pipeline failed", message)
+        _warning(self, "Pipeline failed", message)
 
     def _on_worker_finished(self) -> None:
         self._cancel_button.setEnabled(False)
@@ -1836,8 +1989,17 @@ def _load_stylesheet(app: QApplication) -> None:
 
 
 def run(opts: PipelineOptions | None = None) -> int:
+    _set_windows_app_user_model_id()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
+    app.setApplicationDisplayName(APP_TITLE)
+    try:
+        app.setDesktopFileName(APP_TITLE)
+    except AttributeError:
+        pass
+    icon = _app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     _load_stylesheet(app)
     window = AttrMapGetterWindow(opts)
     window.show()

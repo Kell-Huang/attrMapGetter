@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -31,8 +32,22 @@ AUTH_HOST = str(_hosts["auth_host"])
 # Control concurrency (keep the load low on Productsup).
 MAX_CONCURRENT_WORKERS = int(_http["overview_workers"])
 
-REQUEST_DELAY = float(_http["overview_request_delay"])
+_delay_fallback = float(_http.get("overview_request_delay", 1.0))
+REQUEST_DELAY_MIN = float(
+    _http.get("overview_request_delay_min", _delay_fallback)
+)
+REQUEST_DELAY_MAX = max(
+    REQUEST_DELAY_MIN,
+    float(_http.get("overview_request_delay_max", _delay_fallback)),
+)
 REQUEST_TIMEOUT = float(_http["request_timeout"])
+
+
+def _overview_request_delay() -> float:
+    """Randomized pause before an overview request (avoids fixed cadence)."""
+    if REQUEST_DELAY_MAX > REQUEST_DELAY_MIN:
+        return random.uniform(REQUEST_DELAY_MIN, REQUEST_DELAY_MAX)
+    return REQUEST_DELAY_MIN
 
 
 class FetchError(Exception):
@@ -99,7 +114,7 @@ def _fetch_one(
         raise FetchError("cancelled before request")
 
     url = overview_url(sel)
-    _sleep_interruptibly(REQUEST_DELAY, cancel_event)
+    _sleep_interruptibly(_overview_request_delay(), cancel_event)
     if _is_cancelled(cancel_event):
         raise FetchError("cancelled before request")
 
@@ -142,8 +157,9 @@ def _fetch_one(
     if missing:
         hint = ""
         if "<app-root" in html or "Productsup Platform" in html:
+            host = urlsplit(url).netloc
             hint = (
-                " (got the new Productsup app shell; check "
+                f" (got the new Productsup app shell at {host}; check "
                 "hosts.dataflow_base_url in config/settings.json)"
             )
         raise FetchError(
@@ -246,7 +262,7 @@ def fetch_many(
         auth_file = Path(auth_file)
     if not auth_file.exists():
         raise FetchError(
-            f"{auth_file} not found. Run 'python login_demo.py' or click Login first."
+            f"{auth_file} not found. Click Login in the GUI first."
         )
 
     seen: set[str] = set()

@@ -9,10 +9,11 @@ _hosts = section("hosts")
 _paths = section("paths")
 _pipeline = section("http")["pipeline"]
 
-# REST API host. Overridable via credentials.json's "base_url".
+# REST API host (config/settings.json hosts.api_base_url).
 DEFAULT_API_BASE_URL = str(_hosts["api_base_url"]).rstrip("/")
 
-# Dataflow page host. The host that pu_auth.json cookies belong to.
+# Dataflow page host (config/settings.json hosts.dataflow_base_url).
+# The host that pu_auth.json cookies belong to.
 DATAFLOW_BASE_URL = str(_hosts["dataflow_base_url"]).rstrip("/")
 
 # Default cookie storage file written by the login flow.

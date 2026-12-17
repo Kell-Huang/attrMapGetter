@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping
 
 from .models import DATAFLOW_BASE_URL, DEFAULT_API_BASE_URL
 from .settings import resolve_path, section
@@ -23,21 +22,20 @@ def load_credentials(
 
         {
           "productsup": {
-            "token": "client_id:client_secret",
-            "base_url": "https://platform.productsup.com",
-            "dataflow_base_url": "https://dataflow.productsup.com"
+            "token": "client_id:client_secret"
           }
         }
 
     Returns:
         {
           "token": str,
-          "base_url": str,             # REST API host
-          "dataflow_base_url": str,    # dataflow page host
+          "base_url": str,             # from settings.json hosts.api_base_url
+          "dataflow_base_url": str,    # from settings.json hosts.dataflow_base_url
         }
 
-    `base_url` and `dataflow_base_url` fall back to their respective
-    defaults when missing, empty, or None. Only `token` is required.
+    Only `token` is read from the credentials file. All hosts come from
+    config/settings.json; legacy `base_url` / `dataflow_base_url` fields
+    in older credentials files are ignored.
     """
     if path is None:
         path = resolve_path(section("paths")["credentials_file"])
@@ -46,8 +44,7 @@ def load_credentials(
     if not path.exists():
         raise CredentialsError(
             f"Credentials file not found: {path}. "
-            'Expected format: {"productsup": {"token": "...", '
-            '"base_url": "...", "dataflow_base_url": "..."}}'
+            'Expected format: {"productsup": {"token": "..."}}'
         )
 
     try:
@@ -80,48 +77,13 @@ def load_credentials(
     if not token:
         raise CredentialsError(f"{path}: 'productsup.token' is empty.")
 
-    # -- base_url (REST API) ----------------------------------------------
-    base_url = _read_url_field(block, "base_url", DEFAULT_API_BASE_URL, path)
-
-    # -- dataflow_base_url (dataflow page) --------------------------------
-    dataflow_base_url = _read_url_field(
-        block, "dataflow_base_url", DATAFLOW_BASE_URL, path
-    )
-
+    # Hosts are centralized in config/settings.json; credentials.json is
+    # secrets-only. Legacy URL fields in older files are intentionally ignored.
     return {
         "token": token,
-        "base_url": base_url,
-        "dataflow_base_url": dataflow_base_url,
+        "base_url": DEFAULT_API_BASE_URL,
+        "dataflow_base_url": DATAFLOW_BASE_URL,
     }
-
-
-def _read_url_field(
-    block: Mapping[str, Any],
-    key: str,
-    default: str,
-    path: Path,
-) -> str:
-    """
-    Read an optional URL field from the 'productsup' block.
-
-    Rules:
-        * missing / None     -> default
-        * non-string         -> CredentialsError
-        * empty after strip  -> default
-        * otherwise          -> stripped, trailing '/' removed
-    """
-    raw = block.get(key)
-    if raw is None:
-        return default
-    if not isinstance(raw, str):
-        raise CredentialsError(
-            f"{path}: 'productsup.{key}' must be a string, "
-            f"got {type(raw).__name__}."
-        )
-    stripped = raw.strip()
-    if not stripped:
-        return default
-    return stripped.rstrip("/")
 
 
 _TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_\-]{8,}:[A-Za-z0-9_\-]{8,}")

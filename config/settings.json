@@ -1,6 +1,6 @@
 {
   "hosts": {
-    "api_base_url": "https://platform.productsup.com",
+    "api_base_url": "https://platform-api.productsup.io",
     "dataflow_base_url": "https://dataflow.productsup.com",
     "auth_host": "auth.productsup.com",
     "cookie_domain_suffix": "productsup.com",
@@ -19,15 +19,21 @@
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "request_timeout": 90,
     "overview_workers": 3,
-    "overview_request_delay": 1.0,
+    "overview_request_delay_min": 0.5,
+    "overview_request_delay_max": 1.5,
     "focus_workers": 6,
-    "focus_min_interval": 0.25,
+    "focus_min_interval": 0.1,
+    "focus_max_interval": 0.4,
+    "focus_batch_pause_every": 80,
+    "focus_batch_pause_min": 1.0,
+    "focus_batch_pause_max": 3.0,
     "focus_max_retries": 2,
     "rulebox_channel_workers": 4,
     "api_timeout": [5, 30],
     "retry": {
       "retries": 2,
       "backoff": 1.0,
+      "jitter": 0.2,
       "max_retry_delay": 15.0,
       "statuses": [408, 425, 429, 500, 502, 503, 504]
     },

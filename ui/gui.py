@@ -1717,11 +1717,17 @@ class AttrMapGetterWindow(QMainWindow):
             / "reports"
         )
 
+        root_reports = []
         if report_paths:
+            root_reports = [
+                path for path in report_paths if path.parent == reports_dir
+            ]
             self._log(
                 "INFO",
-                f"Reports: {reports_dir}  ({len(report_paths)} file(s) in subfolders)",
+                f"Reports: {reports_dir}  ({len(report_paths)} file(s))",
             )
+            for path in root_reports:
+                self._log("INFO", f"Summary: {path}")
 
         if failed > 0:
             error_file = reports_dir / ERRORS_FILENAME
@@ -1757,10 +1763,16 @@ class AttrMapGetterWindow(QMainWindow):
                 return
 
         if report_paths:
+            root_note = ""
+            if root_reports:
+                root_note = (
+                    "\n\n(Channel reports are in project subfolders; "
+                    + ", ".join(path.name for path in root_reports)
+                    + " is in the root directory.)"
+                )
             msg = (
                 f"{len(report_paths)} report file(s) written to:\n"
-                f"{reports_dir}\n\n"
-                f"(Files are organized in subfolders by project)"
+                f"{reports_dir}{root_note}"
             )
             if failed > 0:
                 msg += (

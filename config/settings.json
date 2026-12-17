@@ -53,6 +53,7 @@
   "report": {
     "errors_filename": "_errors.xlsx",
     "rulebox_sheet_name": "Ruleboxes",
+    "rulebox_summary_prefix": "Ruleboxes_summary",
     "timestamp_format": "%Y%m%d_%H%M%S"
   }
 }

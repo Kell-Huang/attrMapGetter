@@ -20,8 +20,11 @@ class PipelineWorker(QThread):
                                     (done, total, Selection, status)
         result_ready(object)        a ChannelResult, once per selection
         succeeded(object, object)   (list[ChannelResult], list[Path])
-                                    list[Path] is the per-channel report
-                                    paths; _errors.xlsx is NOT included
+                                    list[Path] is the written report paths:
+                                    per-channel reports (in project
+                                    subfolders) plus the Ruleboxes summary
+                                    workbook at the reports root when
+                                    present; _errors.xlsx is NOT included
                                     (locate it via opts.report_dir).
         failed(str)                 fatal PipelineError message
 

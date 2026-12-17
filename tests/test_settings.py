@@ -130,6 +130,7 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("export_marker", data["validation"])
         self.assertIn("focus_workers", data["http"])
         self.assertIn("rulebox_channel_workers", data["http"])
+        self.assertIn("rulebox_summary_prefix", data["report"])
 
 
 if __name__ == "__main__":

@@ -286,7 +286,10 @@ def run(opts: PipelineOptions | None = None) -> int:
     print("=" * 60)
     print(f"Done: {succeeded} succeeded, {failed} failed.")
     if report_paths:
-        print(f"Reports: {reports_dir}  ({len(report_paths)} file(s) in subfolders)")
+        print(f"Reports: {reports_dir}  ({len(report_paths)} file(s))")
+        for path in report_paths:
+            if path.parent == reports_dir:
+                print(f"Summary: {path}")
     if failed > 0:
         print(f"Errors:  {reports_dir / ERRORS_FILENAME}")
     print("=" * 60)

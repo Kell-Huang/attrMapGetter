@@ -37,10 +37,13 @@ def run(
 
     Returns (results, report_paths):
       * results       -- one ChannelResult per Selection, in input order
-      * report_paths  -- list of .xlsx paths for successful channels;
-                         empty when nothing was written (no successful
-                         results, or an empty run). _errors.xlsx is not
-                         included; locate it via opts.report_dir.
+      * report_paths  -- list of .xlsx paths: per-channel reports in
+                         project subfolders, followed by the cross-channel
+                         Ruleboxes summary workbook at the reports root
+                         when at least one rulebox was retrieved; empty
+                         when nothing was written (no successful results,
+                         or an empty run). _errors.xlsx is not included;
+                         locate it via opts.report_dir.
 
     Raises PipelineError only when the pipeline cannot start (for
     example pu_auth.json missing, duplicate channel ids, output

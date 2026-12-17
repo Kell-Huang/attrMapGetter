@@ -82,6 +82,7 @@ ERRORS_FILENAME = str(_report["errors_filename"])
 # Rulebox sheet -------------------------------------------------------------
 
 RULEBOX_SHEET_NAME = str(_report["rulebox_sheet_name"])
+RULEBOX_SUMMARY_PREFIX = str(_report["rulebox_summary_prefix"])
 RULEBOX_HEADERS = [
     "Row",
     "Stage",
@@ -100,6 +101,19 @@ RULEBOX_HEADERS = [
 ]
 _RULEBOX_WIDTHS = [7, 12, 26, 6, 32, 52, 64, 8, 14, 24, 32, 10, 9, 13]
 _RULEBOX_WRAP_COLS = frozenset({5, 6, 7})  # Rulebox, Description, Parameters
+_RULEBOX_SUMMARY_ID_HEADERS = [
+    "Project",
+    "Project ID",
+    "Site",
+    "Site ID",
+    "Feed",
+    "Channel ID",
+]
+RULEBOX_SUMMARY_HEADERS = _RULEBOX_SUMMARY_ID_HEADERS + RULEBOX_HEADERS
+_RULEBOX_SUMMARY_WIDTHS = [24, 14, 24, 12, 28, 14] + _RULEBOX_WIDTHS
+_RULEBOX_SUMMARY_WRAP_COLS = frozenset(
+    col + len(_RULEBOX_SUMMARY_ID_HEADERS) for col in _RULEBOX_WRAP_COLS
+)
 _RULEBOX_TEXT_ALIGN = Alignment(horizontal="left", vertical="top", wrap_text=True)
 _RULEBOX_HEADER_FILL = PatternFill(
     start_color="1F4E78", end_color="1F4E78", fill_type="solid"
@@ -178,6 +192,10 @@ def write_reports(
                 stale.unlink()
         except OSError:
             pass
+
+    summary_path = _write_rulebox_summary(directory, succeeded, timestamp)
+    if summary_path is not None:
+        written.append(summary_path)
 
     return written
 
@@ -319,13 +337,51 @@ def _estimate_lines(text: str, width: int) -> int:
     )
 
 
-def _write_ruleboxes_sheet(wb: Workbook, result: ChannelResult, ruleboxes) -> None:
-    """Append a Ruleboxes sheet: one row per applied rulebox card."""
-    title = _unique_sheet_name(wb, RULEBOX_SHEET_NAME)
-    sheet = wb.create_sheet(title)
-    sheet.freeze_panes = "A2"
+def _rulebox_display(box) -> tuple[str, str, str]:
+    title_text = _rulebox_title(box)
+    description = str(getattr(box, "description", "") or "")
+    params_text = _format_rulebox_params(box)
+    return title_text, description, params_text
 
-    for col, text in enumerate(RULEBOX_HEADERS, start=1):
+
+def _rulebox_values(
+    box,
+    row_ref,
+    title_text: str,
+    description: str,
+    params_text: str,
+) -> list:
+    stage = str(getattr(box, "stage", "") or "")
+    attr = str(getattr(box, "attribute", "") or "")
+    return [
+        row_ref,
+        _STAGE_LABELS.get(stage, stage),
+        attr,
+        getattr(box, "order", ""),
+        title_text,
+        description,
+        params_text,
+        "Paused" if getattr(box, "paused", False) else "Active",
+        ", ".join(getattr(box, "segments", ()) or ()) or "All",
+        getattr(box, "schedule", ""),
+        ", ".join(getattr(box, "tags", ()) or ()),
+        ", ".join(getattr(box, "groups", ()) or ()),
+        getattr(box, "box_id", ""),
+        getattr(box, "pid", ""),
+    ]
+
+
+def _rulebox_row_height(title_text: str, description: str, params_text: str) -> float:
+    wrapped = max(
+        _estimate_lines(title_text, 30),
+        _estimate_lines(description, 50),
+        _estimate_lines(params_text, 62),
+    )
+    return min(409, max(ROW_HEIGHT_DATA, 14.5 * wrapped + 4))
+
+
+def _write_rulebox_header(sheet: Worksheet, headers: list[str]) -> None:
+    for col, text in enumerate(headers, start=1):
         cell = sheet.cell(row=1, column=col, value=text)
         cell.font = HEADER_WHITE_FONT
         cell.fill = _RULEBOX_HEADER_FILL
@@ -333,6 +389,14 @@ def _write_ruleboxes_sheet(wb: Workbook, result: ChannelResult, ruleboxes) -> No
         cell.border = CELL_BORDER
     sheet.row_dimensions[1].height = ROW_HEIGHT_HEADER
 
+
+def _write_ruleboxes_sheet(wb: Workbook, result: ChannelResult, ruleboxes) -> None:
+    """Append a Ruleboxes sheet: one row per applied rulebox card."""
+    title = _unique_sheet_name(wb, RULEBOX_SHEET_NAME)
+    sheet = wb.create_sheet(title)
+    sheet.freeze_panes = "A2"
+
+    _write_rulebox_header(sheet, RULEBOX_HEADERS)
     for i, width in enumerate(_RULEBOX_WIDTHS, start=1):
         sheet.column_dimensions[get_column_letter(i)].width = width
 
@@ -344,33 +408,13 @@ def _write_ruleboxes_sheet(wb: Workbook, result: ChannelResult, ruleboxes) -> No
         pos = positions.get((stage, attr.lower()))
         # Main sheet: row 1 title, row 2 header, data starts at row 3.
         row_ref = pos + 3 if pos is not None else ""
-        title_text = _rulebox_title(box)
-        description = str(getattr(box, "description", "") or "")
-        params_text = _format_rulebox_params(box)
-        values = [
-            row_ref,
-            _STAGE_LABELS.get(stage, stage),
-            attr,
-            getattr(box, "order", ""),
-            title_text,
-            description,
-            params_text,
-            "Paused" if getattr(box, "paused", False) else "Active",
-            ", ".join(getattr(box, "segments", ()) or ()) or "All",
-            getattr(box, "schedule", ""),
-            ", ".join(getattr(box, "tags", ()) or ()),
-            ", ".join(getattr(box, "groups", ()) or ()),
-            getattr(box, "box_id", ""),
-            getattr(box, "pid", ""),
-        ]
-        _write_rulebox_row(sheet, row, values)
-        wrapped = max(
-            _estimate_lines(title_text, 30),
-            _estimate_lines(description, 50),
-            _estimate_lines(params_text, 62),
+        title_text, description, params_text = _rulebox_display(box)
+        values = _rulebox_values(
+            box, row_ref, title_text, description, params_text
         )
-        sheet.row_dimensions[row].height = min(
-            409, max(ROW_HEIGHT_DATA, 14.5 * wrapped + 4)
+        _write_rulebox_row(sheet, row, values)
+        sheet.row_dimensions[row].height = _rulebox_row_height(
+            title_text, description, params_text
         )
         row += 1
 
@@ -380,14 +424,86 @@ def _write_ruleboxes_sheet(wb: Workbook, result: ChannelResult, ruleboxes) -> No
         )
 
 
-def _write_rulebox_row(sheet: Worksheet, row: int, values: list) -> None:
+def _write_rulebox_summary(
+    directory: Path, results: list[ChannelResult], timestamp: str
+) -> Path | None:
+    """Write one flat Ruleboxes sheet across channels; None when no boxes."""
+    entries: list[tuple[ChannelResult, dict, list]] = []
+    total = 0
+    for result in results:
+        if not result.succeeded:
+            continue
+        boxes = list(getattr(result, "ruleboxes", None) or ())
+        if not boxes:
+            continue
+        entries.append(
+            (result, rulebox.row_position_map(result.rows), boxes)
+        )
+        total += len(boxes)
+    if not total:
+        return None
+
+    wb = Workbook()
+    sheet = wb.active
+    sheet.title = RULEBOX_SHEET_NAME
+    sheet.freeze_panes = "A2"
+    _write_rulebox_header(sheet, RULEBOX_SUMMARY_HEADERS)
+    for i, width in enumerate(_RULEBOX_SUMMARY_WIDTHS, start=1):
+        sheet.column_dimensions[get_column_letter(i)].width = width
+
+    row = 2
+    for result, positions, boxes in entries:
+        sel = result.selection
+        ident = [
+            sel.project_name,
+            sel.project_id,
+            sel.site_name,
+            sel.site_id,
+            sel.channel_name,
+            sel.channel_id,
+        ]
+        for box in boxes:
+            stage = str(getattr(box, "stage", "") or "")
+            attr = str(getattr(box, "attribute", "") or "")
+            pos = positions.get((stage, attr.lower()))
+            row_ref = pos + 3 if pos is not None else ""
+            title_text, description, params_text = _rulebox_display(box)
+            values = ident + _rulebox_values(
+                box, row_ref, title_text, description, params_text
+            )
+            _write_rulebox_row(
+                sheet, row, values, wrap_cols=_RULEBOX_SUMMARY_WRAP_COLS
+            )
+            sheet.row_dimensions[row].height = _rulebox_row_height(
+                title_text, description, params_text
+            )
+            row += 1
+
+    sheet.auto_filter.ref = (
+        f"A1:{get_column_letter(len(RULEBOX_SUMMARY_HEADERS))}{row - 1}"
+    )
+    prefix = _sanitize_filename(RULEBOX_SUMMARY_PREFIX, "Ruleboxes_summary")
+    out_path = directory / f"{prefix}__{timestamp}.xlsx"
+    try:
+        wb.save(out_path)
+    except OSError as exc:
+        raise ReportError(f"cannot write {out_path}: {exc}") from exc
+    return out_path
+
+
+def _write_rulebox_row(
+    sheet: Worksheet,
+    row: int,
+    values: list,
+    wrap_cols: frozenset[int] = _RULEBOX_WRAP_COLS,
+) -> None:
     for col, value in enumerate(values, start=1):
         cell = sheet.cell(row=row, column=col, value=_excel_safe(value))
         if isinstance(cell.value, str) and cell.value.startswith("="):
             # Keep text values as text, never as formulas.
             cell.data_type = "s"
         cell.font = DATA_FONT
-        if col in _RULEBOX_WRAP_COLS:
+        if col in wrap_cols:
             cell.alignment = _RULEBOX_TEXT_ALIGN
         else:
             cell.alignment = DATA_ALIGN

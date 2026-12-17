@@ -261,8 +261,180 @@ class WriteReportsTests(unittest.TestCase):
             ruleboxes=[_make_box(attribute="ExpAttr")],
         )
         paths = reporter.write_reports([result], self.tmp)
+        self.assertEqual(len(paths), 2)
         wb = load_workbook(paths[0])
         self.assertIn("Ruleboxes", wb.sheetnames)
+        self.assertEqual(paths[1].parent, self.tmp)
+        self.assertRegex(
+            paths[1].name,
+            rf"^{reporter.RULEBOX_SUMMARY_PREFIX}__\d{{8}}_\d{{6}}\.xlsx$",
+        )
+
+
+class RuleboxSummaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="amg_summary_"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def test_summary_single_sheet_ordering_and_identifiers(self) -> None:
+        r1 = ChannelResult(
+            selection=make_selection(
+                "500",
+                project_id="p1",
+                project_name="Proj A",
+                site_id="100",
+                site_name="Site A",
+                channel_name="Feed A",
+            ),
+            rows=[
+                ["Imp1", "Rule1", "Inter1", "ExpRule1", "ExpAttr1", "Src1"],
+                ["Imp2", "Rule2", "Inter2", "ExpRule2", "ExpAttr2", "Src2"],
+            ],
+            has_export=True,
+            ruleboxes=[
+                _make_box(
+                    attribute="ExpAttr1",
+                    stage="export",
+                    order=2,
+                    display_title="Box E1",
+                    box_id="501",
+                ),
+                _make_box(
+                    attribute="Inter2",
+                    stage="intermediate",
+                    order=1,
+                    display_title="Box I2",
+                    box_id="502",
+                ),
+            ],
+        )
+        r2 = ChannelResult(
+            selection=make_selection(
+                "600",
+                project_id="p2",
+                project_name="Proj B",
+                site_id="200",
+                site_name="Site B",
+                channel_name="Feed B",
+            ),
+            rows=[["Imp", "Rule", "InterB", "Main Source"]],
+            has_export=False,
+            ruleboxes=[
+                _make_box(
+                    attribute="InterB",
+                    stage="intermediate",
+                    order=1,
+                    display_title="Box B",
+                    box_id="601",
+                )
+            ],
+        )
+        empty = ChannelResult(
+            selection=make_selection("700", channel_name="Feed Empty"),
+            rows=[["Imp", "Rule", "Inter", "Main Source"]],
+            has_export=False,
+        )
+        failed = ChannelResult(
+            selection=make_selection("800", channel_name="Feed Failed"),
+            error="boom",
+            ruleboxes=[_make_box(box_id="801")],
+        )
+
+        paths = reporter.write_reports([r1, r2, empty, failed], self.tmp)
+        summary = paths[-1]
+        self.assertEqual(len(paths), 4)  # 3 channel reports + summary
+        self.assertEqual(summary.parent, self.tmp)
+        self.assertTrue(summary.exists())
+
+        wb = load_workbook(summary)
+        self.assertEqual(wb.sheetnames, ["Ruleboxes"])
+        ws = wb["Ruleboxes"]
+        self.assertEqual(
+            [ws.cell(1, c).value for c in range(1, 21)],
+            reporter.RULEBOX_SUMMARY_HEADERS,
+        )
+        self.assertEqual(ws.max_row, 4)
+        self.assertEqual(ws.freeze_panes, "A2")
+        self.assertEqual(ws.auto_filter.ref, "A1:T4")
+
+        row2 = [ws.cell(2, c).value for c in range(1, 21)]
+        self.assertEqual(
+            row2[:10],
+            [
+                "Proj A",
+                "p1",
+                "Site A",
+                "100",
+                "Feed A",
+                "500",
+                3,
+                "Export",
+                "ExpAttr1",
+                2,
+            ],
+        )
+        self.assertEqual(row2[10], "Box E1")
+        row3 = [ws.cell(3, c).value for c in range(1, 10)]
+        self.assertEqual(
+            row3,
+            [
+                "Proj A",
+                "p1",
+                "Site A",
+                "100",
+                "Feed A",
+                "500",
+                4,
+                "Intermediate",
+                "Inter2",
+            ],
+        )
+        row4 = [ws.cell(4, c).value for c in range(1, 10)]
+        self.assertEqual(
+            row4,
+            [
+                "Proj B",
+                "p2",
+                "Site B",
+                "200",
+                "Feed B",
+                "600",
+                3,
+                "Intermediate",
+                "InterB",
+            ],
+        )
+        for col in reporter._RULEBOX_SUMMARY_WRAP_COLS:
+            self.assertTrue(ws.cell(2, col).alignment.wrap_text)
+        self.assertFalse(ws.cell(2, 3).alignment.wrap_text)
+        self.assertFalse(ws.cell(2, 10).alignment.wrap_text)
+
+    def test_summary_formula_like_values_are_text(self) -> None:
+        result = ChannelResult(
+            selection=make_selection(
+                "500", project_name="=1+1", channel_name="=2+2"
+            ),
+            rows=[["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Src"]],
+            has_export=True,
+            ruleboxes=[_make_box(display_title="=SUM(1)")],
+        )
+        paths = reporter.write_reports([result], self.tmp)
+        wb = load_workbook(paths[-1], data_only=False)
+        ws = wb["Ruleboxes"]
+        for col, expected in ((1, "=1+1"), (5, "=2+2"), (11, "=SUM(1)")):
+            cell = ws.cell(2, col)
+            self.assertEqual(cell.value, expected)
+            self.assertEqual(cell.data_type, "s")
+
+    def test_no_summary_without_ruleboxes(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[["Imp", "Rule", "Inter", "Main Source"]],
+            has_export=False,
+        )
+        paths = reporter.write_reports([result], self.tmp)
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(any(p.parent == self.tmp for p in paths))
 
 
 if __name__ == "__main__":

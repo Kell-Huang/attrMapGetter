@@ -73,6 +73,34 @@ class FormattingHelperTests(unittest.TestCase):
         )
         self.assertEqual(reporter._format_rulebox_params(_make_box(params=())), "")
 
+    def test_rulebox_display_combines_title_and_parameters(self) -> None:
+        params = (
+            rulebox.RuleBoxParam("Mode", "mode", "select", "Text After", ("First", "Text After")),
+            rulebox.RuleBoxParam("Value", "value", "text", "<p>"),
+        )
+        box = _make_box(display_title="Append Column", params=params)
+        title, description, detailed = reporter._rulebox_display(box)
+        self.assertEqual(title, "Append Column")
+        self.assertEqual(description, "Append value")
+        self.assertEqual(
+            detailed,
+            "Append Column\nMode: Text After\nValue: <p>",
+        )
+        # No parameters: detailed cell is just the title (no trailing newline).
+        no_params_box = _make_box(display_title="Trim")
+        title, _description, detailed = reporter._rulebox_display(no_params_box)
+        self.assertEqual(title, "Trim")
+        self.assertEqual(detailed, "Trim")
+
+        # Missing title with parameters: no leading newline.
+        untitled = _make_box(
+            display_title="",
+            title="",
+            params=(rulebox.RuleBoxParam("Mode", "mode", "text", "append"),),
+        )
+        _title, _description, detailed = reporter._rulebox_display(untitled)
+        self.assertEqual(detailed, "Mode: append")
+
     def test_excel_safe(self) -> None:
         self.assertIsNone(reporter._excel_safe(None))
         self.assertEqual(reporter._excel_safe(5), 5)
@@ -161,9 +189,29 @@ class RuleboxesSheetTests(unittest.TestCase):
         unmatched = _make_box(attribute="NotInRows", display_title="Other")
         reporter._write_ruleboxes_sheet(wb, result, [box, unmatched])
         ws = wb["Ruleboxes"]
+        headers = [ws.cell(1, c).value for c in range(1, 15)]
+        self.assertEqual(headers, reporter.RULEBOX_HEADERS)
         self.assertEqual(
-            [ws.cell(1, c).value for c in range(1, 15)], reporter.RULEBOX_HEADERS
+            headers,
+            [
+                "Row",
+                "Stage",
+                "Attribute",
+                "Order",
+                "Rulebox Title",
+                "Description",
+                "Detailed Rulebox",
+                "Status",
+                "Segments",
+                "Schedule",
+                "Tags",
+                "Groups",
+                "Box ID",
+                "PID",
+            ],
         )
+        self.assertNotIn("Parameters", headers)
+        self.assertNotIn("Rulebox", headers)
         row = [ws.cell(2, c).value for c in range(1, 15)]
         self.assertEqual(
             row,
@@ -174,7 +222,7 @@ class RuleboxesSheetTests(unittest.TestCase):
                 1,
                 "Append Column",
                 "Append value",
-                "Mode: Text After",
+                "Append Column\nMode: Text After",
                 "Paused",
                 "segment A",
                 "Always execute",
@@ -208,9 +256,10 @@ class RuleboxesSheetTests(unittest.TestCase):
         path = tmp / "out.xlsx"
         wb.save(path)
         reloaded = load_workbook(path, data_only=False)
-        cell = reloaded["Ruleboxes"].cell(2, 5)
-        self.assertEqual(cell.value, "=SUM(1)")
-        self.assertEqual(cell.data_type, "s")
+        for col in (5, 7):  # Rulebox Title and Detailed Rulebox
+            cell = reloaded["Ruleboxes"].cell(2, col)
+            self.assertEqual(cell.value, "=SUM(1)")
+            self.assertEqual(cell.data_type, "s")
 
 
 class WriteReportsTests(unittest.TestCase):
@@ -298,6 +347,15 @@ class RuleboxSummaryTests(unittest.TestCase):
                     order=2,
                     display_title="Box E1",
                     box_id="501",
+                    params=(
+                        rulebox.RuleBoxParam(
+                            "Mode",
+                            "mode",
+                            "select",
+                            "Text After",
+                            ("First", "Text After"),
+                        ),
+                    ),
                 ),
                 _make_box(
                     attribute="Inter2",
@@ -373,7 +431,18 @@ class RuleboxSummaryTests(unittest.TestCase):
                 2,
             ],
         )
-        self.assertEqual(row2[10], "Box E1")
+        self.assertEqual(row2[10], "Box E1")  # Rulebox Title
+        self.assertEqual(row2[11], "Append value")  # Description
+        self.assertEqual(
+            row2[12], "Box E1\nMode: Text After"
+        )  # Detailed Rulebox
+        self.assertEqual(
+            [
+                ws.cell(1, c).value
+                for c in (11, 12, 13)
+            ],
+            ["Rulebox Title", "Description", "Detailed Rulebox"],
+        )
         row3 = [ws.cell(3, c).value for c in range(1, 10)]
         self.assertEqual(
             row3,
@@ -421,7 +490,12 @@ class RuleboxSummaryTests(unittest.TestCase):
         paths = reporter.write_reports([result], self.tmp)
         wb = load_workbook(paths[-1], data_only=False)
         ws = wb["Ruleboxes"]
-        for col, expected in ((1, "=1+1"), (5, "=2+2"), (11, "=SUM(1)")):
+        for col, expected in (
+            (1, "=1+1"),
+            (5, "=2+2"),
+            (11, "=SUM(1)"),
+            (13, "=SUM(1)"),
+        ):
             cell = ws.cell(2, col)
             self.assertEqual(cell.value, expected)
             self.assertEqual(cell.data_type, "s")

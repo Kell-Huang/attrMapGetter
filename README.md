@@ -276,6 +276,10 @@ serves the web app shell, not the REST API).
     with `Project` / `Project ID` / `Site` / `Site ID` / `Feed` /
     `Channel ID` columns ahead of the regular Ruleboxes columns; channel
     reports stay in their project subfolders.
+  - Each Ruleboxes sheet has one row per applied rulebox: `Rulebox Title`
+    holds the card title (ready for filtering) and `Detailed Rulebox`
+    combines that title with its `Label: value` parameter lines; there is
+    no separate Parameters column.
   - `--refresh` re-fetches cached HTML; rulebox/Twig caches are separate.
     Twig intermediate caches are shared per site, so refresh clears each
     site's intermediate Twig cache at most once per run and later channels

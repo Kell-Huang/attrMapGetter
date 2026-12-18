@@ -88,9 +88,9 @@ RULEBOX_HEADERS = [
     "Stage",
     "Attribute",
     "Order",
-    "Rulebox",
+    "Rulebox Title",
     "Description",
-    "Parameters",
+    "Detailed Rulebox",
     "Status",
     "Segments",
     "Schedule",
@@ -100,7 +100,9 @@ RULEBOX_HEADERS = [
     "PID",
 ]
 _RULEBOX_WIDTHS = [7, 12, 26, 6, 32, 52, 64, 8, 14, 24, 32, 10, 9, 13]
-_RULEBOX_WRAP_COLS = frozenset({5, 6, 7})  # Rulebox, Description, Parameters
+_RULEBOX_WRAP_COLS = frozenset(
+    {5, 6, 7}
+)  # Rulebox Title, Description, Detailed Rulebox
 _RULEBOX_SUMMARY_ID_HEADERS = [
     "Project",
     "Project ID",
@@ -337,11 +339,19 @@ def _estimate_lines(text: str, width: int) -> int:
     )
 
 
+def _rulebox_detailed(box) -> str:
+    """Rulebox title followed by its parameter lines in one report cell."""
+    title_text = _rulebox_title(box)
+    params_text = _format_rulebox_params(box)
+    return "\n".join(part for part in (title_text, params_text) if part)
+
+
 def _rulebox_display(box) -> tuple[str, str, str]:
+    """Return (title, description, detailed rulebox) for report columns."""
     title_text = _rulebox_title(box)
     description = str(getattr(box, "description", "") or "")
-    params_text = _format_rulebox_params(box)
-    return title_text, description, params_text
+    detailed_text = _rulebox_detailed(box)
+    return title_text, description, detailed_text
 
 
 def _rulebox_values(
@@ -349,7 +359,7 @@ def _rulebox_values(
     row_ref,
     title_text: str,
     description: str,
-    params_text: str,
+    detailed_text: str,
 ) -> list:
     stage = str(getattr(box, "stage", "") or "")
     attr = str(getattr(box, "attribute", "") or "")
@@ -360,7 +370,7 @@ def _rulebox_values(
         getattr(box, "order", ""),
         title_text,
         description,
-        params_text,
+        detailed_text,
         "Paused" if getattr(box, "paused", False) else "Active",
         ", ".join(getattr(box, "segments", ()) or ()) or "All",
         getattr(box, "schedule", ""),
@@ -371,11 +381,11 @@ def _rulebox_values(
     ]
 
 
-def _rulebox_row_height(title_text: str, description: str, params_text: str) -> float:
+def _rulebox_row_height(title_text: str, description: str, detailed_text: str) -> float:
     wrapped = max(
         _estimate_lines(title_text, 30),
         _estimate_lines(description, 50),
-        _estimate_lines(params_text, 62),
+        _estimate_lines(detailed_text, 62),
     )
     return min(409, max(ROW_HEIGHT_DATA, 14.5 * wrapped + 4))
 
@@ -408,13 +418,13 @@ def _write_ruleboxes_sheet(wb: Workbook, result: ChannelResult, ruleboxes) -> No
         pos = positions.get((stage, attr.lower()))
         # Main sheet: row 1 title, row 2 header, data starts at row 3.
         row_ref = pos + 3 if pos is not None else ""
-        title_text, description, params_text = _rulebox_display(box)
+        title_text, description, detailed_text = _rulebox_display(box)
         values = _rulebox_values(
-            box, row_ref, title_text, description, params_text
+            box, row_ref, title_text, description, detailed_text
         )
         _write_rulebox_row(sheet, row, values)
         sheet.row_dimensions[row].height = _rulebox_row_height(
-            title_text, description, params_text
+            title_text, description, detailed_text
         )
         row += 1
 
@@ -467,15 +477,15 @@ def _write_rulebox_summary(
             attr = str(getattr(box, "attribute", "") or "")
             pos = positions.get((stage, attr.lower()))
             row_ref = pos + 3 if pos is not None else ""
-            title_text, description, params_text = _rulebox_display(box)
+            title_text, description, detailed_text = _rulebox_display(box)
             values = ident + _rulebox_values(
-                box, row_ref, title_text, description, params_text
+                box, row_ref, title_text, description, detailed_text
             )
             _write_rulebox_row(
                 sheet, row, values, wrap_cols=_RULEBOX_SUMMARY_WRAP_COLS
             )
             sheet.row_dimensions[row].height = _rulebox_row_height(
-                title_text, description, params_text
+                title_text, description, detailed_text
             )
             row += 1
 

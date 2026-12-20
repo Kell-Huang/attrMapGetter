@@ -5,6 +5,80 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and versions use the `vX.Y.Z` form shown by `python main.py --version` and
 the GUI header.
 
+## [v0.4.0] - 2026-12-20
+
+### Changed
+
+- GUI refresh checkbox is now labelled **Refresh all caches (HTML + Twig
+  + rulebox)** with a tooltip listing what is bypassed; the CLI
+  `--refresh` help says the same.
+- Channel tree search is debounced (200 ms) and its placeholder/tooltip
+  state that only nodes already loaded in the tree are searched.
+- Cache manager dialog sizes its minimum width from the button row
+  (with extra horizontal slack on **Clear selected ...**) so button
+  labels never clip under wider font metrics; the Options card **Reload
+  config** / **Caches ...** buttons also get a little horizontal slack.
+- Result dialogs list failed channels (up to 10, with a `… (+N more; see
+  _errors.xlsx)` hint) and the **Retry failed** button re-runs only those
+  channels with the options of the finished run.
+- Settings derived at import time are now re-derived on reload: modules
+  register `core.settings.on_reload` hooks (`models`, `api`, `fetcher`,
+  `focus`, `http_retry`, `login`, `parser`, `reporter`), `PipelineOptions`
+  defaults read `section()` through `default_factory`, and auth-file /
+  host helpers resolve settings per call. `reload_settings()` is now
+  atomic: it validates the new file first and restores the previous
+  settings if a derived value is invalid; `settings_diff()` reports
+  changed dotted keys.
+
+### Added
+
+- **ACTIVE ONLY** toggle in the Channels card (control row under the
+  search field, next to Expand/Collapse): hides inactive channels in the
+  tree and excludes them from the run (checked inactive rows keep their
+  checkmarks but are skipped; turning the toggle off restores them). It
+  combines with the tree search, applies to channels loaded after it is
+  switched on, updates the footer hint with the hidden count, and logs
+  how many checked inactive channels were skipped when a run starts. The
+  choice is remembered in `config/ui_state.ini` (`options/active_only`);
+  CLI: `--active-only` filters inactive channels out of the interactive
+  channel list and turns the GUI toggle on at launch.
+- Result dialogs (reports ready / all channels failed) gained an **Open
+  reports folder** button that opens the reports directory in the OS file
+  manager; a warning is shown if the folder is missing or cannot be
+  opened. `ui.theme` gained `_show_message_with_actions`,
+  `_information_with_actions` and `_warning_with_actions` helpers
+  (returning the clicked action key).
+- The GUI remembers its last options (output folder, refresh, split by
+  site, rulebox switches/attrs/match mode, window geometry and splitter)
+  in `config/ui_state.ini` (`paths.ui_state_file`, git-ignored); restored
+  on start, saved on close, and explicit CLI flags still override the
+  remembered values for that launch.
+- Session expiry precheck: `core/session.py` reads the earliest
+  `pu_auth.json` cookie expiry for the Dataflow host
+  (`session_expiry`, `session_remaining_minutes`, `format_remaining`).
+  The GUI logs the remaining time, shows it in the Login tooltip and asks
+  before starting when the cookie is expired or within
+  `login.session_warn_minutes` (default 10, matching the roughly
+  30-minute server cookie lifetime) with options to log in now,
+  continue, or cancel. The CLI prints the same notice after the base
+  URLs.
+- **Reload config** button in the Options card: re-reads
+  `config/settings.json` (or the `ATTRMAPGETTER_CONFIG` file) without
+  restarting. On success it lists the changed dotted keys and notes,
+  updates the Output dir / Split-by-site defaults when the user has not
+  customised them, rebuilds the API client and re-checks the session when
+  `hosts`/`paths` changed, re-applies `style.qss`, and refreshes the
+  session-expiry notice; on failure the previous settings stay active and
+  a warning explains why. Blocked while a pipeline or login is running.
+- Cache manager (`core/cache.py`, `ui/cache_dialog.py`): **Caches ...**
+  button in the Options card opens a dialog listing the Overview HTML,
+  Twig and Rulebox cache categories under the current output folder with
+  file counts, sizes and a total. It can refresh the stats, open the
+  output folder, and clear the selected categories after a confirmation
+  (reports are never touched; partial deletion errors are reported; the
+  rulebox in-process empty-result cache is reset). Clearing is disabled
+  while a pipeline or channel fetch is running.
+
 ## [v0.3.0] - 2026-12-20
 
 ### Added

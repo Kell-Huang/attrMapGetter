@@ -27,20 +27,29 @@ Playwright dependency).
 │                                                                      │
 │ ui/main_window.py                 AttrMapGetterWindow + _ApiWorker   │
 │   - QTreeWidget (project → site → channel)                           │
-│   - tri-state cascade, lazy loading, search                          │
+│   - tri-state cascade, lazy load, debounced search (loaded nodes)    │
 │   - Login button (email+password → OTP, password reset if required)  │
 │   - "Remember password" option (Windows DPAPI-encrypted local file)  │
-│   - Options card (refresh / "Fetch rulebox details" master toggle    │
-│     + optional intermediate stage + rulebox attrs + Exact/Broad mode │
-│     + out dir + site-subfolder switch)                               │
+│   - Options card ("Refresh all caches" toggle / "Fetch rulebox       │
+│     details" master toggle + optional intermediate stage + attrs     │
+│     + Exact/Broad mode + out dir + site-subfolder switch +           │
+│     Reload config / Caches ... buttons)                              │
 │   - Log card, progress bar, status (incl. Writing n/N, cancelled)    │
 │   - Cancel at every stage (unloaded-node fetch, pipeline, writing)   │
 │   - App icon on main window, login dialog and message boxes          │
+│   - Session-cookie expiry in Login tooltip, startup log and Start    │
+│   - Result dialogs: failed list + Retry failed / Open reports folder │
 │                                                                      │
 │ ui/login.py                       LoginWorker(QThread) / LoginDialog │
 │   - drives core.login.LoginFlow off the GUI thread                   │
 │   - saves/clears core.secret_store encrypted credentials             │
 │   - shows "Login successful" dialog when cookies are saved           │
+│                                                                      │
+│ ui/preferences.py                 QSettings-backed GUI state         │
+│   - saved Options card values, window geometry and splitter state    │
+│                                                                      │
+│ ui/cache_dialog.py                Cache manager dialog               │
+│   - per-category file count/size; clears selected caches (busy guard)│
 │                                                                      │
 │ ui/widgets.py                     Reusable widgets                   │
 │   - card/button factories, self-painted header band and login rail   │
@@ -98,7 +107,10 @@ Playwright dependency).
 │   - stores only ciphertext in config/saved_login.json                │
 │                                                                      │
 │ core/settings.py                  Central config loader              │
-│   - reads config/settings.json (hosts, endpoints, http, paths, ...)  │
+│   - reads config/settings.json (atomic reload + on_reload hooks)     │
+│                                                                      │
+│ core/cache.py                     Cache statistics / clearing        │
+│   - html / twig / rulebox cache dirs under the output directory      │
 │                                                                      │
 │ core/parser.py                    thin wrapper around attInvestigator│
 │   - bypasses AttrInvestigator.get_cur_dir() input()                  │
@@ -151,7 +163,8 @@ attrMapGetter/
 │
 ├── core/                     UI-agnostic functional layer
 │   ├── __init__.py
-│   ├── settings.py           Loads config/settings.json
+│   ├── settings.py           Loads config/settings.json (+ atomic reload)
+│   ├── cache.py              Cache statistics and clearing helpers
 │   ├── models.py             Dataclasses + shared defaults
 │   ├── credentials.py        Reads API token; hosts from settings
 │   ├── api.py                Productsup REST client
@@ -173,6 +186,8 @@ attrMapGetter/
 │   ├── worker.py             QThread wrapper around pipeline.run
 │   ├── gui.py                PySide6 entry point (run) + legacy re-exports
 │   ├── main_window.py        AttrMapGetterWindow + API worker thread
+│   ├── cache_dialog.py       Cache manager dialog (sizes + clear)
+│   ├── preferences.py        QSettings-backed UI state (config/ui_state.ini)
 │   ├── login.py              LoginWorker + two-step LoginDialog
 │   ├── widgets.py            Card/button factories, header band, login rail
 │   ├── theme.py              App constants, icons, message boxes, QSS loader
@@ -238,20 +253,42 @@ All non-styling tunables live in `config/settings.json`, grouped by
 purpose: `hosts` (API / dataflow / auth hostnames), `endpoints` (URL
 path templates and default login URL), `http` (timeouts, worker counts,
 request pacing, retry policy), `paths` (auth, credentials, output,
-saved-login and style files), `login`, `validation` (required HTML
-markers: `source-columns` and `intermediate-columns`; an export section
-is detected when present) and `report` (file / sheet names,
+saved-login, UI-state and style files), `login` (`max_steps`,
+`session_warn_minutes`), `validation` (required HTML markers:
+`source-columns` and `intermediate-columns`; an export section is
+detected when present) and `report` (file / sheet names,
 `rulebox_summary_prefix` for the cross-channel workbook,
 `write_workers` for parallel per-channel report writing,
 `group_by_site` for the site subfolder layout, `rulebox_lists` for
 long-list compaction thresholds and the `Rulebox Lists` sheet, and
-timestamp format). Relative paths in `paths` are resolved against the
+timestamp format). `paths.ui_state_file` (default `config/ui_state.ini`)
+is where the GUI remembers its Options card values, the **ACTIVE ONLY**
+tree toggle, window geometry and splitter layout; delete it to reset the
+remembered UI.
+`login.session_warn_minutes` (default `10`) is how soon before the
+dataflow session cookie expires the GUI prompts at Start and the CLI
+prints a warning. Relative paths in `paths` are resolved against the
 project root, not the process working directory, so the app can be
 launched from any directory. The application name and version live in
-`core/version.py` (currently `v0.3.0`) and feed both `main.py --version`
+`core/version.py` (currently `v0.4.0`) and feed both `main.py --version`
 and the GUI header pill. Set `ATTRMAPGETTER_CONFIG` to load an alternative
 settings file. Channels without an export section (4-column dataflows)
 are supported end-to-end.
+
+**Reload config** (Options card) re-reads the settings file (including an
+`ATTRMAPGETTER_CONFIG` override) at runtime without restarting: the new
+file is parsed and validated first and swapped atomically, so an unreadable
+or malformed file — or an invalid derived value — leaves the previous
+settings active and shows the error. Modules that cache values derived
+from settings register `core.settings.on_reload` hooks and re-derive them
+for subsequent runs (HTTP workers/timeouts/retries, focus pacing gate,
+endpoints/hosts, report names and `rulebox_lists` thresholds,
+`PipelineOptions` defaults, `paths.*`, login limits); the GUI updates its
+Output dir and Split-by-site defaults only when you have not customised
+those fields, rebuilds the API client / re-checks the session when
+`hosts` or `paths` changed, and re-applies `style.qss`. The button is
+blocked while a pipeline or login is running. The dialog lists the changed
+dotted keys and any notes (kept custom output dir, reloaded client, ...).
 
 Report writing is tuned under `report`:
 - `write_workers` — worker processes for writing per-channel `.xlsx`
@@ -285,8 +322,10 @@ Report writing is tuned under `report`:
   check), `preview_values` (default `10`) and `preview_max_chars`
   (default `500`). A list-valued parameter is compacted in workbook cells
   when its value count exceeds `min_values` or its text length exceeds
-  `min_chars`. Settings are read at process start, so restart the app
-  after editing them. Intermediate-stage long lists are site-level and
+  `min_chars`. Settings are read at process start; in the GUI the
+  **Reload config** button re-applies edited values to the next run
+  without a restart (other launch methods need a restart).
+  Intermediate-stage long lists are site-level and
   written once per site into a shared `Rulebox Lists__{timestamp}.xlsx`
   (inside the site folder when `group_by_site` is on; in the project
   folder as `{site}__Rulebox Lists__{timestamp}.xlsx` when it is off).
@@ -362,12 +401,56 @@ serves the web app shell, not the REST API).
   shown as `cancelled`, the status bar shows `Writing n/N`). Cancelled
   runs are reported apart from failures in the log, status bar and result
   dialog; report-writer warnings such as Excel cell truncation appear in
-  the log panel as `[WARN]` lines.
+  the log panel as `[WARN]` lines. The success and all-failed result
+  dialogs offer an **Open reports folder** button that opens the reports
+  directory in the OS file manager; when channels failed, the dialog also
+  lists them (name, id and error; up to 10 entries, the rest are in
+  `_errors.xlsx`) and offers **Retry failed**, which re-runs only the
+  failed selections with the same options as the original run (cancelled
+  channels are not retried). The channel search is debounced (200 ms) and
+  filters only nodes already loaded in the tree (expand a project/site
+  first to load its children; the placeholder and tooltip say so).
+  Under the search field, the **ACTIVE ONLY** toggle hides inactive
+  channels in the tree and excludes them from the next run: checking a
+  site/project still cascades as usual, but inactive channels are skipped
+  when the run starts and while unloaded nodes are expanded (turning the
+  toggle off brings back their check states unchanged). It combines with
+  the search box (searching does not reveal hidden inactive channels),
+  applies to channels loaded after the toggle is switched on, and the
+  footer hint shows how many inactive channels are hidden; the setting is
+  remembered in `config/ui_state.ini` and can be enabled at launch with
+  `--active-only`.
+  **Refresh all caches (HTML + Twig + rulebox)** bypasses all three caches
+  and is equivalent to the CLI `--refresh` flag. The last Options card
+  values (out dir, refresh, split by site, rulebox switches/attrs/match)
+  and the window/splitter layout are saved to `config/ui_state.ini` on
+  close and restored on the next launch; non-default CLI flags (such as
+  `--out`, `--refresh`, `--rulebox`) override the remembered values for
+  that launch. **Caches ...** opens the Cache manager: it lists the
+  Overview HTML, Twig and Rulebox cache categories under the current
+  Output dir with file counts and sizes (plus a total), can open the
+  output folder, and clears the selected categories after a confirmation
+  that spells out what will be deleted; reports are never touched and
+  the Clear button is disabled while a pipeline or channel fetch is
+  running (and clearing the rulebox cache also drops the in-process
+  empty-result cache). **Reload config** re-reads `config/settings.json`
+  at runtime (see Configuration).
+- Session expiry precheck: the GUI logs the remaining dataflow session
+  cookie minutes at startup and after login and shows them in the
+  **Login** button tooltip. Starting a run when the cookie is expired or
+  expires within `login.session_warn_minutes` (default 10 min) asks
+  whether to login now (Yes), continue anyway (No) or cancel (Cancel);
+  the CLI prints the remaining minutes or a `[WARN]` line instead of
+  waiting for a mid-run 401/403.
 - CLI menu: `python main.py --ui cli`. The CLI reuses `pu_auth.json`
   written by the GUI login; if it is missing or expired, click **Login**
-  in the GUI first. Its final summary reports cancelled channels
-  separately (`Done: S succeeded, C cancelled, F failed.`), and it exits
-  with `0` only when nothing failed or was cancelled.
+  in the GUI first. Add `--active-only` to list and select active channels
+  only (inactive channels are filtered out of each site's list; a site
+  with none prints `No active channels in this site.`); with the GUI the
+  same flag switches the **ACTIVE ONLY** tree toggle on for that launch.
+  Its final summary reports cancelled channels separately (`Done: S
+  succeeded, C cancelled, F failed.`), and it exits with `0` only when
+  nothing failed or was cancelled.
 - Rulebox details:
   - `python main.py --rulebox` — export-stage ruleboxes (adds a
     `Ruleboxes` sheet to each channel report)
@@ -481,10 +564,12 @@ serves the web app shell, not the REST API).
     rulebox lists and column-title rows. Empty parses log structural
     diagnostics, and `tests/fixtures/rulebox_focus_golden.html` covers the
     expected markup shape.
-  - `--refresh` re-fetches cached HTML; rulebox/Twig caches are separate.
-    Twig intermediate caches are shared per site, so refresh clears each
-    site's intermediate Twig cache at most once per run and later channels
-    reuse the fresh templates. Old unversioned Twig caches are ignored and
+  - `--refresh` (GUI **Refresh all caches (HTML + Twig + rulebox)**)
+    bypasses the overview HTML, Twig (intermediate + export) and rulebox
+    (intermediate + export + empty-result) caches. Twig intermediate
+    caches are shared per site, so refresh clears each site's
+    intermediate Twig cache at most once per run and later channels reuse
+    the fresh templates. Old unversioned Twig caches are ignored and
     rebuilt automatically.
 
 ### Report columns and connections
@@ -546,7 +631,7 @@ and manual dispatch). Linux runners install the Qt runtime libraries so
 the offscreen GUI tests run there too; Windows runners additionally
 exercise the DPAPI saved-password tests.
 
-It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, per-site shared Twig caching and batched cross-channel Twig enrichment, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, parallel HTML parsing (pool results and serial fallback), 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, long-list compaction with `List Ref` / `Full list:` hints, shared per-site and per-feed export `Rulebox Lists` sheets (site-folder and flat layouts, deduplication, all-cancelled sites), the streamed row-XML list writer (openpyxl parity with special characters, flush boundary, truncation warning, fallback), Excel cell-limit truncation warnings and highlights, write progress/cancellation ordering and skipped feeds, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring and cancellation summary, GUI option controls, rulebox progress display, cancelling while unloaded channels are fetched, cancelled-run dialogs and statuses, login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
+It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, per-site shared Twig caching and batched cross-channel Twig enrichment, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, parallel HTML parsing (pool results and serial fallback), 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, long-list compaction with `List Ref` / `Full list:` hints, shared per-site and per-feed export `Rulebox Lists` sheets (site-folder and flat layouts, deduplication, all-cancelled sites), the streamed row-XML list writer (openpyxl parity with special characters, flush boundary, truncation warning, fallback), Excel cell-limit truncation warnings and highlights, write progress/cancellation ordering and skipped feeds, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring and cancellation summary, GUI option controls, saved UI state restore/override/save, the ACTIVE ONLY tree filter (chip state/icon, inactive hiding, search interplay, hint readout, selection and unloaded-node exclusion, skipped-channel log, persistence), debounced loaded-node search, session-cookie expiry parsing/formatting and Start precheck, rulebox progress display, cancelling while unloaded channels are fetched, cancelled-run dialogs and statuses, result-dialog report-folder action, failed-channel listing and retry-failed queueing, multi-action message-box helper, cache statistics/clearing and the Cache manager dialog (selection, confirmation, busy guard, partial deletion errors, button-fit sizing), atomic settings reload with rollback on invalid files/values and module/option refreshers, the GUI Reload config flow (default updates, kept custom out dir, error handling, busy guard, API client and auth-file refresh), login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), CLI session notice, CLI `--active-only` parsing and channel filtering, and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
 
 ### 😖say good byeeeeee to tedious investigationnnnnnn
 

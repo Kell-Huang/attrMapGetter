@@ -40,7 +40,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--refresh",
         action="store_true",
-        help="Ignore cached HTML and re-fetch from Productsup.",
+        help=(
+            "Refresh all caches (overview HTML, Twig and rulebox) and "
+            "re-fetch from Productsup."
+        ),
     )
     parser.add_argument(
         "--no-site-folders",
@@ -48,6 +51,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Write per-channel reports directly under reports/{project}/ "
             "instead of reports/{project}/{site}/."
+        ),
+    )
+    parser.add_argument(
+        "--active-only",
+        action="store_true",
+        help=(
+            "Only include active channels: the GUI hides inactive channels "
+            "and skips them at run time; the CLI lists/selects active "
+            "channels only."
         ),
     )
     parser.add_argument(
@@ -146,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         rulebox_attrs=rulebox_attrs,
         rulebox_attr_match=args.rulebox_attr_match or "exact",
         group_by_site=group_by_site,
+        active_only=args.active_only,
     )
 
     if args.ui == "gui":

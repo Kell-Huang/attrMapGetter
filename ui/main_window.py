@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import threading
+import time
 import warnings
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QSize, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -32,23 +35,37 @@ from PySide6.QtWidgets import (
 from core import api as pu_api
 from core import secret_store
 from core import session as pu_session
+from core import settings as pu_settings
 from core import twig
 from core.credentials import CredentialsError, load_credentials, redact_token
-from core.models import Channel, PipelineOptions, Project, Selection, Site
+from core.models import (
+    Channel,
+    PipelineOptions,
+    Project,
+    Selection,
+    Site,
+    default_auth_file,
+)
 from core.pipeline import STAGE_DONE, STAGE_FETCHING, STAGE_PARSING, STAGE_WRITING
 from core.reporter import ERRORS_FILENAME
 from core.settings import resolve_path, section
 
+from .cache_dialog import CacheManagerDialog
 from .login import LoginDialog, LoginWorker
+from .preferences import UiState, load_ui_state, save_ui_state
 from .theme import (
     APP_SUBTITLE,
     APP_TITLE,
     APP_VERSION,
     _app_icon,
     _information,
+    _information_with_actions,
+    _load_stylesheet,
+    _open_local_folder,
     _question,
     _set_tracking,
     _warning,
+    _warning_with_actions,
 )
 from .widgets import (
     _MainHeaderBand,
@@ -61,6 +78,41 @@ from .worker import PipelineWorker
 
 class _FetchCancelled(Exception):
     """Raised inside the background channel fetch when the user cancels."""
+
+
+MAX_FAILED_CHANNELS_IN_DIALOG = 10
+MAX_FAILED_ERROR_CHARS = 160
+DEFAULT_TREE_HINT = "Check Project, Site or Channel. Tri-state cascades both ways."
+
+
+def _lamp_icon_path(active: bool) -> Path:
+    """Small status dot icon for the ACTIVE ONLY scope switch."""
+    name = "lamp_on.svg" if active else "lamp_off.svg"
+    return Path(__file__).resolve().parent / "icons" / name
+
+
+def _format_failed_channels(
+    failed_results: list,
+    *,
+    limit: int = MAX_FAILED_CHANNELS_IN_DIALOG,
+    max_error_chars: int = MAX_FAILED_ERROR_CHARS,
+) -> str:
+    """Bullet list of failed channels for result dialogs (capped)."""
+    lines: list[str] = []
+    for result in failed_results[:limit]:
+        sel = result.selection
+        label = sel.channel_name or sel.channel_id
+        error = " ".join(str(result.error or "").split())
+        if len(error) > max_error_chars:
+            error = error[: max_error_chars - 1].rstrip() + "…"
+        if error:
+            lines.append(f"  - {label} ({sel.channel_id}): {error}")
+        else:
+            lines.append(f"  - {label} ({sel.channel_id})")
+    extra = len(failed_results) - limit
+    if extra > 0:
+        lines.append(f"  … (+{extra} more; see {ERRORS_FILENAME})")
+    return "\n".join(lines)
 
 
 class _ApiWorker(QThread):
@@ -124,6 +176,10 @@ class AttrMapGetterWindow(QMainWindow):
         self._active_reports_dir: Path | None = None
         # Layout choice of the running worker (True = project/site folders).
         self._active_group_by_site: bool | None = None
+        # Options snapshot of the running worker (used by "Retry failed").
+        self._active_run_options: PipelineOptions | None = None
+        # (failed selections, options) waiting for the old worker to finish.
+        self._pending_retry: tuple[list[Selection], PipelineOptions] | None = None
         # Login state and worker.
         self._session_ok: bool = False
         self._last_login_email: str = ""
@@ -131,30 +187,29 @@ class AttrMapGetterWindow(QMainWindow):
         self._login_dialog: LoginDialog | None = None
 
         self._build_ui()
+        self._restore_ui_state()
         self._apply_initial_options(opts)
 
         QTimer.singleShot(0, self._bootstrap)
 
-    def _apply_initial_options(self, opts: PipelineOptions | None) -> None:
-        """Apply CLI-provided options to the Options card widgets."""
-        if opts is None:
-            return
-        self._refresh_check.setChecked(bool(opts.refresh))
-        self._group_site_check.setChecked(bool(opts.group_by_site))
-        self._out_edit.setText(str(opts.out_dir))
-        self._out_edit.setCursorPosition(0)
-        self._rulebox_attrs_edit.setText(", ".join(opts.rulebox_attrs or ()))
-        match = "broad" if opts.rulebox_attr_match == "broad" else "exact"
-        self._rulebox_attr_match_combo.setCurrentIndex(
-            self._rulebox_attr_match_combo.findData(match)
+    def _restore_ui_state(self) -> None:
+        """Restore the last used Options card values and window layout."""
+        state = load_ui_state()
+        if state.out_dir:
+            self._out_edit.setText(state.out_dir)
+            self._out_edit.setCursorPosition(0)
+        self._refresh_check.setChecked(bool(state.refresh))
+        if state.group_by_site is not None:
+            self._group_site_check.setChecked(bool(state.group_by_site))
+        self._active_only_button.setChecked(bool(state.active_only))
+        self._rulebox_attrs_edit.setText(state.rulebox_attrs)
+        index = self._rulebox_attr_match_combo.findData(
+            state.rulebox_attr_match
         )
-
-        stages = tuple(opts.rulebox_stages or ())
-        master = bool(stages)
-        intermediate = master and "intermediate" in stages
-        # Block signals while setting initial state so the intermediate
-        # confirmation dialog is not shown at startup; sync enabled state
-        # explicitly afterwards.
+        if index >= 0:
+            self._rulebox_attr_match_combo.setCurrentIndex(index)
+        master = bool(state.rulebox_enabled)
+        intermediate = master and bool(state.rulebox_intermediate)
         self._rulebox_check.blockSignals(True)
         self._rulebox_inter_check.blockSignals(True)
         try:
@@ -164,6 +219,78 @@ class AttrMapGetterWindow(QMainWindow):
             self._rulebox_check.blockSignals(False)
             self._rulebox_inter_check.blockSignals(False)
         self._on_rulebox_toggled(master)
+        if not state.geometry.isEmpty():
+            self.restoreGeometry(state.geometry)
+        if not state.splitter_state.isEmpty():
+            self._splitter.restoreState(state.splitter_state)
+
+    def _save_ui_state(self) -> None:
+        """Persist Options card values and window layout for next launch."""
+        state = UiState(
+            out_dir=self._out_edit.text().strip(),
+            refresh=self._refresh_check.isChecked(),
+            group_by_site=self._group_site_check.isChecked(),
+            rulebox_enabled=self._rulebox_check.isChecked(),
+            rulebox_intermediate=self._rulebox_inter_check.isChecked(),
+            rulebox_attrs=self._rulebox_attrs_edit.text(),
+            rulebox_attr_match=str(
+                self._rulebox_attr_match_combo.currentData() or "exact"
+            ),
+            active_only=self._active_only_button.isChecked(),
+            geometry=self.saveGeometry(),
+            splitter_state=self._splitter.saveState(),
+        )
+        try:
+            save_ui_state(state)
+        except Exception as exc:  # noqa: BLE001 - saving is best-effort
+            self._log("WARNING", f"Could not save UI state: {exc}")
+
+    def _apply_initial_options(self, opts: PipelineOptions | None) -> None:
+        """Overlay non-default CLI options on the restored Options card.
+
+        ``python main.py`` passes a default ``PipelineOptions``; values
+        equal to the defaults leave the remembered GUI state untouched.
+        Explicit CLI flags (e.g. ``--out``, ``--refresh``, ``--rulebox``)
+        override the remembered values for this launch.
+        """
+        if opts is None:
+            return
+        defaults = PipelineOptions()
+        if opts.refresh != defaults.refresh:
+            self._refresh_check.setChecked(bool(opts.refresh))
+        if opts.group_by_site != defaults.group_by_site:
+            self._group_site_check.setChecked(bool(opts.group_by_site))
+        if opts.active_only != defaults.active_only:
+            self._active_only_button.setChecked(bool(opts.active_only))
+        if Path(opts.out_dir) != Path(defaults.out_dir):
+            self._out_edit.setText(str(opts.out_dir))
+            self._out_edit.setCursorPosition(0)
+        if tuple(opts.rulebox_attrs or ()) != tuple(
+            defaults.rulebox_attrs or ()
+        ):
+            self._rulebox_attrs_edit.setText(", ".join(opts.rulebox_attrs or ()))
+        if opts.rulebox_attr_match != defaults.rulebox_attr_match:
+            match = "broad" if opts.rulebox_attr_match == "broad" else "exact"
+            self._rulebox_attr_match_combo.setCurrentIndex(
+                self._rulebox_attr_match_combo.findData(match)
+            )
+
+        stages = tuple(opts.rulebox_stages or ())
+        if stages != tuple(defaults.rulebox_stages or ()):
+            master = bool(stages)
+            intermediate = master and "intermediate" in stages
+            # Block signals while setting initial state so the intermediate
+            # confirmation dialog is not shown at startup; sync enabled
+            # state explicitly afterwards.
+            self._rulebox_check.blockSignals(True)
+            self._rulebox_inter_check.blockSignals(True)
+            try:
+                self._rulebox_check.setChecked(master)
+                self._rulebox_inter_check.setChecked(intermediate)
+            finally:
+                self._rulebox_check.blockSignals(False)
+                self._rulebox_inter_check.blockSignals(False)
+            self._on_rulebox_toggled(master)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -249,6 +376,7 @@ class AttrMapGetterWindow(QMainWindow):
         splitter.setStretchFactor(0, 55)
         splitter.setStretchFactor(1, 45)
         splitter.setSizes([700, 580])
+        self._splitter = splitter
         return splitter
 
     def _build_tree_card(self) -> QWidget:
@@ -257,20 +385,47 @@ class AttrMapGetterWindow(QMainWindow):
         )
 
         search_row = QHBoxLayout()
-        search_row.setContentsMargins(20, 4, 20, 12)
+        search_row.setContentsMargins(20, 4, 20, 8)
         self._search_edit = QLineEdit()
         self._search_edit.setObjectName("searchInput")
-        self._search_edit.setPlaceholderText("Search by name or id ...")
-        self._search_edit.textChanged.connect(self._on_search_changed)
+        self._search_edit.setPlaceholderText(
+            "Search loaded nodes by name or id ..."
+        )
+        self._search_edit.setToolTip(
+            "Filters the nodes already loaded in the tree. Expand a project "
+            "or site first to load its children; unloaded sites and their "
+            "channels are not searched."
+        )
+        self._search_edit.textChanged.connect(self._on_search_input)
+        search_row.addWidget(self._search_edit, 1)
+        layout.addLayout(search_row)
+
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(20, 0, 20, 12)
+        filter_row.setSpacing(8)
+        self._active_only_button = QPushButton("ACTIVE ONLY")
+        self._active_only_button.setObjectName("scopeSwitch")
+        self._active_only_button.setCheckable(True)
+        self._active_only_button.setIconSize(QSize(8, 8))
+        self._active_only_button.setIcon(QIcon(str(_lamp_icon_path(False))))
+        self._active_only_button.setAccessibleName("Show active channels only")
+        self._active_only_button.setToolTip(
+            "Show active channels only. Inactive channels are hidden and "
+            "excluded from the next run; turn this off to bring them back."
+        )
+        _set_tracking(self._active_only_button, 1.1)
+        self._active_only_button.toggled.connect(self._on_active_only_toggled)
 
         expand_btn = _make_flat_button("Expand all")
         collapse_btn = _make_flat_button("Collapse all")
         expand_btn.clicked.connect(lambda: self._tree.expandAll())
         collapse_btn.clicked.connect(lambda: self._tree.collapseAll())
 
-        search_row.addWidget(self._search_edit, 1)
-        search_row.addWidget(expand_btn)
-        search_row.addWidget(collapse_btn)
+        filter_row.addWidget(self._active_only_button, 0, Qt.AlignVCenter)
+        filter_row.addStretch(1)
+        filter_row.addWidget(expand_btn)
+        filter_row.addWidget(collapse_btn)
+        layout.addLayout(filter_row)
 
         self._tree = QTreeWidget()
         self._tree.setHeaderHidden(True)
@@ -279,13 +434,12 @@ class AttrMapGetterWindow(QMainWindow):
         self._tree.itemExpanded.connect(self._on_item_expanded)
         self._tree.itemChanged.connect(self._on_item_changed)
 
-        hint = QLabel("Check Project, Site or Channel. Tri-state cascades both ways.")
-        hint.setObjectName("hintLabel")
-        hint.setContentsMargins(20, 0, 20, 16)
+        self._tree_hint = QLabel(DEFAULT_TREE_HINT)
+        self._tree_hint.setObjectName("hintLabel")
+        self._tree_hint.setContentsMargins(20, 0, 20, 16)
 
-        layout.addLayout(search_row)
         layout.addWidget(self._tree, 1)
-        layout.addWidget(hint)
+        layout.addWidget(self._tree_hint)
         return card
 
     def _build_right_column(self) -> QWidget:
@@ -306,8 +460,16 @@ class AttrMapGetterWindow(QMainWindow):
         form_layout.setContentsMargins(20, 4, 20, 18)
         form_layout.setSpacing(12)
 
-        self._refresh_check = QCheckBox("Force refresh HTML (ignore cache)")
+        self._refresh_check = QCheckBox(
+            "Refresh all caches (HTML + Twig + rulebox)"
+        )
         self._refresh_check.setChecked(False)
+        self._refresh_check.setToolTip(
+            "When checked, cached overview HTML is re-fetched and the Twig "
+            "(intermediate + export) and rulebox (intermediate + export + "
+            "cached empty results) caches are ignored and rebuilt. Leave "
+            "unchecked to reuse all caches."
+        )
 
         self._group_site_check = QCheckBox(
             "Split reports into site subfolders (reports/project/site)"
@@ -387,6 +549,33 @@ class AttrMapGetterWindow(QMainWindow):
         form_layout.addLayout(rulebox_attrs_row)
         form_layout.addLayout(out_row)
 
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(8)
+        self._reload_config_button = _make_flat_button("Reload config")
+        self._reload_config_button.setToolTip(
+            "Re-read config/settings.json without restarting. Changes apply "
+            "to the GUI defaults and to the next run."
+        )
+        self._reload_config_button.clicked.connect(
+            self._on_reload_config_clicked
+        )
+        self._cache_button = _make_flat_button("Caches ...")
+        self._cache_button.setToolTip(
+            "Inspect and clear cached HTML, Twig and rulebox data in the "
+            "output folder."
+        )
+        self._cache_button.clicked.connect(
+            self._on_open_cache_manager_clicked
+        )
+        # Leave a little horizontal slack so labels never clip under
+        # larger font metrics.
+        for button in (self._reload_config_button, self._cache_button):
+            button.setMinimumWidth(button.sizeHint().width() + 12)
+        actions_row.addWidget(self._reload_config_button)
+        actions_row.addWidget(self._cache_button)
+        actions_row.addStretch(1)
+        form_layout.addLayout(actions_row)
+
         layout.addLayout(form_layout)
         return card
 
@@ -464,6 +653,7 @@ class AttrMapGetterWindow(QMainWindow):
         self._session_ok = pu_session.session_exists()
         if self._session_ok:
             self._log("INFO", "pu_auth.json found.")
+            self._log_session_expiry()
         else:
             self._log(
                 "WARNING",
@@ -474,6 +664,81 @@ class AttrMapGetterWindow(QMainWindow):
         self._refresh_login_button()
         self._refresh_start_enabled()
         self._load_projects()
+
+    def _session_remaining(self) -> int | None:
+        """Remaining minutes of the dataflow session cookie (best-effort)."""
+        try:
+            return pu_session.session_remaining_minutes()
+        except Exception:  # noqa: BLE001 - expiry info must never break the GUI
+            return None
+
+    def _log_session_expiry(self) -> None:
+        remaining = self._session_remaining()
+        if remaining is None:
+            return
+        if remaining < 0:
+            self._log(
+                "WARNING",
+                "Dataflow session cookie "
+                f"{pu_session.format_remaining(remaining)}. "
+                "Click Login to refresh the session.",
+            )
+        elif remaining < pu_session.session_warn_minutes():
+            self._log(
+                "WARNING",
+                "Dataflow session cookie "
+                f"{pu_session.format_remaining(remaining)}; it may expire "
+                "during a long run.",
+            )
+        else:
+            self._log(
+                "INFO",
+                "Dataflow session cookie "
+                f"{pu_session.format_remaining(remaining)}.",
+            )
+
+    def _check_session_before_start(self) -> bool:
+        """Warn before Start when the session cookie is expired/expiring.
+
+        Returns False when the run must not start (user chose to login now
+        or cancelled); True when the run may proceed.
+        """
+        remaining = self._session_remaining()
+        if remaining is None:
+            return True
+        warn_minutes = pu_session.session_warn_minutes()
+        if remaining >= warn_minutes:
+            return True
+        if remaining < 0:
+            status = (
+                "The dataflow session cookie "
+                f"{pu_session.format_remaining(remaining)}."
+            )
+            title = "Session cookie expired"
+        else:
+            status = (
+                f"The dataflow session cookie expires in {remaining} min "
+                f"(warning threshold: {warn_minutes} min)."
+            )
+            title = "Session cookie expiring soon"
+        answer = _question(
+            self,
+            title,
+            f"{status}\n\n"
+            "Long runs can fail with 401/403 errors or get redirected to "
+            "the login page once the session expires.\n\n"
+            "Login again before starting?\n"
+            "(Yes = login now, No = continue anyway, Cancel = don't start)",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        if answer == QMessageBox.Yes:
+            self._session_ok = False
+            self._refresh_login_button()
+            self._refresh_start_enabled()
+            self._on_login_clicked()
+            return False
+        return answer == QMessageBox.No
 
     def _load_projects(self) -> None:
         if self._client is None:
@@ -516,6 +781,7 @@ class AttrMapGetterWindow(QMainWindow):
             self._suppress_changed = False
 
         self._set_status_value("Ready", "ready")
+        self._update_tree_hint()
         self._refresh_start_enabled()
 
     def _on_item_expanded(self, item: QTreeWidgetItem) -> None:
@@ -664,6 +930,8 @@ class AttrMapGetterWindow(QMainWindow):
         finally:
             self._suppress_changed = False
 
+        self._on_search_changed(self._search_edit.text())
+        self._update_tree_hint()
         self._refresh_start_enabled()
 
     @staticmethod
@@ -833,10 +1101,68 @@ class AttrMapGetterWindow(QMainWindow):
     def _flush_search(self) -> None:
         self._on_search_changed(self._search_edit.text())
 
+    # -- ACTIVE ONLY scope switch --------------------------------------
+
+    def _active_only_enabled(self) -> bool:
+        button = getattr(self, "_active_only_button", None)
+        return bool(button is not None and button.isChecked())
+
+    def _is_inactive_channel_item(self, item: QTreeWidgetItem) -> bool:
+        info = item.data(0, Qt.UserRole) or {}
+        if info.get("type") != "channel":
+            return False
+        ch = self._channel_cache.get(info.get("id")) or info.get("data")
+        return ch is not None and not ch.active
+
+    def _hidden_by_active_filter(self, item: QTreeWidgetItem) -> bool:
+        return self._active_only_enabled() and self._is_inactive_channel_item(
+            item
+        )
+
+    def _on_active_only_toggled(self, checked: bool) -> None:
+        self._active_only_button.setIcon(
+            QIcon(str(_lamp_icon_path(bool(checked))))
+        )
+        self._on_search_changed(self._search_edit.text())
+        self._update_tree_hint()
+
+    def _update_tree_hint(self) -> None:
+        """Show a live readout in the footer when the filter is engaged."""
+        if not self._active_only_enabled():
+            self._tree_hint.setText(DEFAULT_TREE_HINT)
+            return
+        hidden = sum(
+            1
+            for item in self._iter_channel_items()
+            if self._is_inactive_channel_item(item)
+        )
+        if hidden:
+            noun = "channel" if hidden == 1 else "channels"
+            self._tree_hint.setText(
+                f"Active only: {hidden} inactive {noun} hidden and "
+                "excluded from the run."
+            )
+        else:
+            self._tree_hint.setText(
+                "Active only: no inactive channels loaded."
+            )
+
+    def _count_skipped_inactive_checked(self) -> int:
+        """Checked inactive channels excluded from the run by ACTIVE ONLY."""
+        if not self._active_only_enabled():
+            return 0
+        skipped = 0
+        for item in self._iter_channel_items():
+            if item.checkState(0) != Qt.Checked:
+                continue
+            if self._is_inactive_channel_item(item):
+                skipped += 1
+        return skipped
+
     def _set_all_visible(self, parent: QTreeWidgetItem) -> None:
         for i in range(parent.childCount()):
             child = parent.child(i)
-            child.setHidden(False)
+            child.setHidden(self._hidden_by_active_filter(child))
             self._set_all_visible(child)
 
     def _filter_tree(self, parent: QTreeWidgetItem, needle: str) -> bool:
@@ -848,9 +1174,11 @@ class AttrMapGetterWindow(QMainWindow):
             item_id = str(info.get("id") or "").lower()
             own_match = needle in name or needle in item_id
             sub_match = self._filter_tree(child, needle)
-            visible = own_match or sub_match
+            visible = (
+                own_match or sub_match
+            ) and not self._hidden_by_active_filter(child)
             child.setHidden(not visible)
-            if sub_match:
+            if visible and sub_match:
                 child.setExpanded(True)
             if visible:
                 any_visible = True
@@ -862,6 +1190,249 @@ class AttrMapGetterWindow(QMainWindow):
         )
         if chosen:
             self._out_edit.setText(chosen)
+
+    # -- cache manager -------------------------------------------------
+
+    def _current_out_dir(self) -> Path:
+        raw = self._out_edit.text().strip()
+        return Path(raw) if raw else resolve_path(section("paths")["out_dir"])
+
+    def _on_open_cache_manager_clicked(self) -> None:
+        dialog = CacheManagerDialog(
+            self,
+            self._current_out_dir(),
+            is_busy=lambda: (
+                self._worker is not None or self._fetching_worker
+            ),
+            on_cleared=self._on_caches_cleared,
+        )
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _on_caches_cleared(self, message: str) -> None:
+        self._log("INFO", message)
+
+    # -- config reload -------------------------------------------------
+
+    def _config_busy(self) -> bool:
+        return (
+            self._worker is not None
+            or self._fetching_worker
+            or (
+                self._login_worker is not None
+                and self._login_worker.isRunning()
+            )
+        )
+
+    @staticmethod
+    def _same_path_value(raw: str | Path, other: Path) -> bool:
+        candidate = Path(raw)
+        if candidate == other:
+            return True
+        try:
+            return candidate.resolve() == other.resolve()
+        except OSError:
+            return False
+
+    def _on_reload_config_clicked(self) -> None:
+        if self._config_busy():
+            _warning(
+                self,
+                "Cannot reload config",
+                "A pipeline or login is in progress. Wait for it to finish "
+                "before reloading config/settings.json.",
+            )
+            return
+        old_settings = pu_settings.snapshot_settings()
+        old_paths = old_settings.get("paths", {})
+        old_report = old_settings.get("report", {})
+        old_out_default = resolve_path(old_paths.get("out_dir", "output"))
+        old_group_default = bool(old_report.get("group_by_site", True))
+        try:
+            new_settings = pu_settings.reload_settings()
+        except pu_settings.SettingsError as exc:
+            self._log("ERROR", f"Config reload failed: {exc}")
+            _warning(
+                self,
+                "Config reload failed",
+                f"{pu_settings.settings_path()} was not applied; the previous "
+                f"settings remain active.\n\n{exc}",
+            )
+            return
+
+        changed = pu_settings.settings_diff(old_settings, new_settings)
+        notes: list[str] = []
+        notes.extend(
+            self._apply_reloaded_config_defaults(
+                new_settings, old_out_default, old_group_default
+            )
+        )
+        notes.extend(
+            self._reload_runtime_after_config(old_settings, new_settings)
+        )
+        if changed:
+            self._log(
+                "INFO",
+                f"Settings reloaded ({len(changed)} change(s)): "
+                + ", ".join(changed),
+            )
+        else:
+            self._log("INFO", "Settings reloaded: no changes.")
+        for note in notes:
+            self._log("INFO", note)
+
+        lines: list[str] = []
+        if changed:
+            lines.append(
+                f"Reloaded {pu_settings.settings_path()} "
+                f"({len(changed)} change(s)):"
+            )
+            shown = changed[:20]
+            lines.extend(f"  - {key}" for key in shown)
+            if len(changed) > len(shown):
+                lines.append(f"  … (+{len(changed) - len(shown)} more)")
+        else:
+            lines.append(
+                f"Reloaded {pu_settings.settings_path()}: no differences "
+                "from the previous configuration."
+            )
+        if notes:
+            lines.append("")
+            lines.extend(notes)
+        lines.append("")
+        lines.append("Changes apply to the GUI defaults and to the next run.")
+        _information(self, "Config reloaded", "\n".join(lines))
+
+    def _apply_reloaded_config_defaults(
+        self,
+        new_settings: dict,
+        old_out_default: Path,
+        old_group_default: bool,
+    ) -> list[str]:
+        """Apply new defaults where the user has not customised the field."""
+        notes: list[str] = []
+        new_paths = new_settings.get("paths", {})
+        new_report = new_settings.get("report", {})
+        new_out_default = resolve_path(
+            new_paths.get("out_dir", old_out_default)
+        )
+        current_out = self._out_edit.text().strip()
+        if new_out_default != old_out_default:
+            if not current_out or self._same_path_value(
+                current_out, old_out_default
+            ):
+                self._out_edit.setText(str(new_out_default))
+                self._out_edit.setCursorPosition(0)
+                notes.append(
+                    f"Output dir default updated to {new_out_default}."
+                )
+            else:
+                notes.append(
+                    f"Output dir kept as {current_out} "
+                    f"(new default: {new_out_default})."
+                )
+        new_group_default = bool(
+            new_report.get("group_by_site", old_group_default)
+        )
+        if new_group_default != old_group_default:
+            if self._group_site_check.isChecked() == old_group_default:
+                self._group_site_check.setChecked(new_group_default)
+                notes.append(
+                    "Split reports into site subfolders default updated to "
+                    f"{'on' if new_group_default else 'off'}."
+                )
+            else:
+                notes.append(
+                    "Split reports into site subfolders kept at the "
+                    "current choice."
+                )
+        return notes
+
+    def _reload_runtime_after_config(
+        self, old_settings: dict, new_settings: dict
+    ) -> list[str]:
+        """Re-apply stylesheet, API client and session state after reload."""
+        notes: list[str] = []
+        old_hosts = old_settings.get("hosts", {})
+        new_hosts = new_settings.get("hosts", {})
+        old_paths = old_settings.get("paths", {})
+        new_paths = new_settings.get("paths", {})
+
+        app = QApplication.instance()
+        if app is not None:
+            _load_stylesheet(app)
+
+        hosts_changed = (
+            old_hosts.get("api_base_url") != new_hosts.get("api_base_url")
+            or old_hosts.get("dataflow_base_url")
+            != new_hosts.get("dataflow_base_url")
+        )
+        creds_path_changed = old_paths.get(
+            "credentials_file"
+        ) != new_paths.get("credentials_file")
+        if hosts_changed or creds_path_changed:
+            try:
+                creds = load_credentials()
+                client = pu_api.PuApiClient(
+                    creds["token"], creds["base_url"]
+                )
+            except (CredentialsError, ValueError) as exc:
+                notes.append(
+                    "API client kept (could not reload credentials): "
+                    f"{exc}"
+                )
+                if "dataflow_base_url" in new_hosts:
+                    self._dataflow_base_url = str(
+                        new_hosts["dataflow_base_url"]
+                    ).rstrip("/")
+            else:
+                old_creds = self._credentials or {}
+                had_client = self._client is not None
+                need_client = (
+                    not had_client
+                    or old_creds.get("token") != creds["token"]
+                    or old_creds.get("base_url") != creds["base_url"]
+                )
+                self._credentials = creds
+                self._base_url = creds["base_url"]
+                self._dataflow_base_url = creds["dataflow_base_url"]
+                if need_client:
+                    self._client = client
+                    notes.append(
+                        "API client reloaded "
+                        f"(base URL: {self._base_url})."
+                    )
+                    if (
+                        not had_client
+                        and self._tree.topLevelItemCount() == 0
+                    ):
+                        self._load_projects()
+                        notes.append("Loading projects with the new client.")
+                if (
+                    old_hosts.get("dataflow_base_url")
+                    != new_hosts.get("dataflow_base_url")
+                ):
+                    notes.append(
+                        "Dataflow base URL is now "
+                        f"{self._dataflow_base_url}."
+                    )
+
+        old_auth = resolve_path(
+            old_paths.get("auth_file", "pu_auth.json")
+        )
+        new_auth = resolve_path(
+            new_paths.get("auth_file", old_paths.get("auth_file", "pu_auth.json"))
+        )
+        if old_auth != new_auth:
+            self._session_ok = pu_session.session_exists()
+            notes.append(
+                f"Auth file is now {new_auth}"
+                + ("" if self._session_ok else " (missing; click Login).")
+            )
+            self._refresh_login_button()
+        self._refresh_start_enabled()
+        self._log_session_expiry()
+        return notes
 
     def _on_rulebox_toggled(self, checked: bool) -> None:
         self._rulebox_inter_check.setEnabled(checked)
@@ -912,6 +1483,7 @@ class AttrMapGetterWindow(QMainWindow):
 
     def _collect_selections(self) -> list[Selection]:
         selections: list[Selection] = []
+        active_only = self._active_only_enabled()
         for item in self._iter_channel_items():
             if item.checkState(0) != Qt.Checked:
                 continue
@@ -919,6 +1491,8 @@ class AttrMapGetterWindow(QMainWindow):
             cid = info.get("id")
             ch = self._channel_cache.get(cid)
             if ch is None:
+                continue
+            if active_only and not ch.active:
                 continue
             selections.append(ch.to_selection(self._dataflow_base_url))
         return selections
@@ -968,6 +1542,9 @@ class AttrMapGetterWindow(QMainWindow):
 
         # Prevent double-clicks from starting multiple workers
         if self._worker is not None or self._fetching_worker:
+            return
+
+        if not self._check_session_before_start():
             return
 
         selections = self._collect_selections()
@@ -1048,6 +1625,7 @@ class AttrMapGetterWindow(QMainWindow):
                 unloaded_projects,
                 unloaded_sites,
                 fetch_cancel,
+                self._active_only_enabled(),
             )
             self._fetch_worker = fetch_worker
             fetch_worker.loaded.connect(
@@ -1071,6 +1649,7 @@ class AttrMapGetterWindow(QMainWindow):
         unloaded_projects,
         unloaded_sites,
         cancel_event: threading.Event | None = None,
+        active_only: bool = False,
     ) -> list:
         """Helper called in a background thread to fetch missing channels."""
         if self._client is None:
@@ -1091,6 +1670,8 @@ class AttrMapGetterWindow(QMainWindow):
                 check_cancelled()
                 for ch in channels:
                     self._channel_cache[ch.id] = ch
+                    if active_only and not ch.active:
+                        continue
                     if ch.id not in existing_ids:
                         current_sels.append(ch.to_selection(self._dataflow_base_url))
                         existing_ids.add(ch.id)
@@ -1101,6 +1682,8 @@ class AttrMapGetterWindow(QMainWindow):
             check_cancelled()
             for ch in channels:
                 self._channel_cache[ch.id] = ch
+                if active_only and not ch.active:
+                    continue
                 if ch.id not in existing_ids:
                     current_sels.append(ch.to_selection(self._dataflow_base_url))
                     existing_ids.add(ch.id)
@@ -1148,7 +1731,11 @@ class AttrMapGetterWindow(QMainWindow):
         )
 
     def _begin_pipeline(
-        self, selections: list[Selection], opts: PipelineOptions
+        self,
+        selections: list[Selection],
+        opts: PipelineOptions,
+        *,
+        retry: bool = False,
     ) -> None:
         """Start the actual pipeline after selections are finalized."""
         self._fetching_worker = False
@@ -1162,13 +1749,29 @@ class AttrMapGetterWindow(QMainWindow):
             )
             return
 
+        self._cancel_requested = False
+        self._active_reports_dir = opts.report_dir
+        self._active_group_by_site = opts.group_by_site
+        self._active_run_options = opts
+        self._start_button.setEnabled(False)
+        self._cancel_button.setEnabled(True)
+
+        prefix = "Retrying failed channels" if retry else "Starting pipeline"
         self._log_view.clear()
         self._progress_bar.setValue(0)
         self._progress_label.setText(f"0/{len(selections)}")
         self._set_status_value("Running", "running")
+        if not retry:
+            skipped = self._count_skipped_inactive_checked()
+            if skipped:
+                noun = "channel" if skipped == 1 else "channels"
+                self._log(
+                    "INFO",
+                    f"Active only: skipped {skipped} inactive {noun}.",
+                )
         self._log(
             "INFO",
-            f"Starting pipeline: {len(selections)} channel(s), "
+            f"{prefix}: {len(selections)} channel(s), "
             f"out_dir={opts.out_dir}, refresh={opts.refresh}, "
             f"rulebox={'+'.join(opts.rulebox_stages) or 'off'}"
             + (
@@ -1199,7 +1802,22 @@ class AttrMapGetterWindow(QMainWindow):
             self._login_button.setText("Login")
             self._login_button.setProperty("flat", True)
             self._login_button.setProperty("secondary", False)
-            self._login_button.setToolTip("Your session is active. Click to login again.")
+            remaining = self._session_remaining()
+            if remaining is None:
+                tip = "Your session is active. Click to login again."
+            elif remaining < 0:
+                tip = (
+                    "Dataflow session cookie "
+                    f"{pu_session.format_remaining(remaining)}. "
+                    "Click to login again."
+                )
+            else:
+                tip = (
+                    "Your session is active; dataflow session cookie "
+                    f"{pu_session.format_remaining(remaining)}. "
+                    "Click to login again."
+                )
+            self._login_button.setToolTip(tip)
         else:
             self._login_button.setText("Login")
             self._login_button.setProperty("flat", False)
@@ -1227,7 +1845,7 @@ class AttrMapGetterWindow(QMainWindow):
             old.wait(1000)
             old.deleteLater()
 
-        auth_file = pu_session.DEFAULT_AUTH_FILE
+        auth_file = default_auth_file()
         saved_email = ""
         saved_password = ""
         try:
@@ -1299,6 +1917,7 @@ class AttrMapGetterWindow(QMainWindow):
         if email:
             self._log("INFO", f"Logged in as {email}")
         self._session_ok = True
+        self._log_session_expiry()
         self._refresh_login_button()
         self._set_status_value("Ready", "ready")
         remember_note = ""
@@ -1458,6 +2077,21 @@ class AttrMapGetterWindow(QMainWindow):
         succeeded = sum(1 for r in results if r.succeeded)
         cancelled = sum(1 for r in results if r.cancelled)
         failed = len(results) - succeeded - cancelled
+        failed_results = [r for r in results if r.error and not r.cancelled]
+        # Snapshot run context before any dialog opens: the worker's
+        # finished signal can be delivered while a modal box is open and
+        # clears the active-* fields.
+        run_opts = self._active_run_options
+        group_by_site = self._active_group_by_site
+        reports_dir = (
+            self._active_reports_dir
+            if self._active_reports_dir is not None
+            else Path(
+                self._out_edit.text().strip()
+                or resolve_path(section("paths")["out_dir"])
+            )
+            / "reports"
+        )
         if cancelled:
             self._log(
                 "INFO",
@@ -1469,16 +2103,6 @@ class AttrMapGetterWindow(QMainWindow):
                 "INFO",
                 f"Pipeline done: {succeeded} succeeded / {failed} failed.",
             )
-
-        reports_dir = (
-            self._active_reports_dir
-            if self._active_reports_dir is not None
-            else Path(
-                self._out_edit.text().strip()
-                or resolve_path(section("paths")["out_dir"])
-            )
-            / "reports"
-        )
 
         root_reports = []
         if report_paths:
@@ -1536,12 +2160,17 @@ class AttrMapGetterWindow(QMainWindow):
                 self._on_login_clicked()
                 return
 
+        actions: list[tuple[str, str]] = []
+        if failed_results and run_opts is not None:
+            actions.append(("retry", "Retry failed"))
+        actions.append(("open", "Open reports folder"))
+
         if report_paths:
             root_note = ""
             if root_reports:
                 layout = (
                     "project/site subfolders"
-                    if self._active_group_by_site is not False
+                    if group_by_site is not False
                     else "project subfolders"
                 )
                 root_note = (
@@ -1558,12 +2187,17 @@ class AttrMapGetterWindow(QMainWindow):
                     f"\n\n{failed} channel(s) failed. "
                     f"See {ERRORS_FILENAME} in the root directory."
                 )
+                if failed_results:
+                    msg += "\n" + _format_failed_channels(failed_results)
             if cancelled > 0:
                 msg += f"\n\n{cancelled} channel(s) cancelled."
                 title = "Cancelled" if failed == 0 else "Run cancelled"
             else:
                 title = "Reports ready"
-            _information(self, title, msg)
+            choice = _information_with_actions(self, title, msg, actions)
+            self._handle_result_action(
+                choice, failed_results, run_opts, reports_dir
+            )
         elif cancelled > 0 and failed == 0:
             _information(
                 self,
@@ -1576,9 +2210,68 @@ class AttrMapGetterWindow(QMainWindow):
                 f"All {failed} channel(s) failed.\n"
                 f"See {ERRORS_FILENAME} in:\n{reports_dir}"
             )
+            if failed_results:
+                msg += "\n\n" + _format_failed_channels(failed_results)
             if cancelled > 0:
                 msg += f"\n\n{cancelled} channel(s) cancelled."
-            _warning(self, "All channels failed", msg)
+            choice = _warning_with_actions(
+                self, "All channels failed", msg, actions
+            )
+            self._handle_result_action(
+                choice, failed_results, run_opts, reports_dir
+            )
+
+    def _handle_result_action(
+        self,
+        choice: str | None,
+        failed_results: list,
+        run_opts: PipelineOptions | None,
+        reports_dir: Path,
+    ) -> None:
+        if choice == "open":
+            self._open_reports_folder(reports_dir)
+        elif choice == "retry":
+            self._queue_retry(failed_results, run_opts)
+
+    def _queue_retry(
+        self, failed_results: list, opts: PipelineOptions | None
+    ) -> None:
+        selections = [
+            r.selection for r in failed_results if r.selection is not None
+        ]
+        if not selections or opts is None:
+            return
+        self._pending_retry = (selections, opts)
+        # If the worker's finished signal already ran while the result
+        # dialog was open, start the retry on the next event-loop turn;
+        # otherwise _on_worker_finished starts it.
+        if self._worker is None:
+            QTimer.singleShot(0, self._start_pending_retry)
+
+    def _start_pending_retry(self) -> None:
+        retry = self._pending_retry
+        if retry is None:
+            return
+        self._pending_retry = None
+        if self._worker is not None or self._fetching_worker:
+            return
+        selections, opts = retry
+        self._begin_pipeline(selections, opts, retry=True)
+
+    def _open_reports_folder(self, reports_dir: Path) -> None:
+        if not reports_dir.is_dir():
+            _warning(
+                self,
+                "Reports folder not found",
+                f"The reports folder does not exist:\n{reports_dir}",
+            )
+            return
+        if not _open_local_folder(reports_dir):
+            _warning(
+                self,
+                "Could not open reports folder",
+                f"The system file manager could not open:\n{reports_dir}",
+            )
 
     def _on_failed(self, message: str) -> None:
         self._log("ERROR", message)
@@ -1591,7 +2284,10 @@ class AttrMapGetterWindow(QMainWindow):
         self._cancel_requested = False
         self._active_reports_dir = None
         self._active_group_by_site = None
+        self._active_run_options = None
         self._refresh_start_enabled()
+        if self._pending_retry is not None:
+            QTimer.singleShot(0, self._start_pending_retry)
 
     def _log(self, level: str, message: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -1606,6 +2302,7 @@ class AttrMapGetterWindow(QMainWindow):
             style.polish(self._status_value)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._save_ui_state()
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(5000)

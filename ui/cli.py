@@ -5,6 +5,7 @@ from pathlib import Path
 
 from core import api as pu_api
 from core import pipeline
+from core import session as pu_session
 from core import twig
 from core.credentials import CredentialsError, load_credentials, redact_token
 from core.models import Channel, PipelineOptions, Project, Selection, Site
@@ -111,12 +112,20 @@ def _pick_sites(client: pu_api.PuApiClient, project: Project) -> list[Site]:
 
 
 def _pick_channels(
-    client: pu_api.PuApiClient, site: Site, project: Project
+    client: pu_api.PuApiClient,
+    site: Site,
+    project: Project,
+    active_only: bool = False,
 ) -> list[Channel]:
     _print_header(f"Channels of site: {site.title} ({site.id})")
     channels = client.list_channels(site, project)
+    if active_only:
+        channels = [c for c in channels if c.active]
     if not channels:
-        print("No channels in this site.")
+        if active_only:
+            print("No active channels in this site.")
+        else:
+            print("No channels in this site.")
         return []
 
     def _channel_line(c: Channel) -> str:
@@ -139,6 +148,7 @@ def _pick_channels(
 def _collect_selections(
     client: pu_api.PuApiClient,
     dataflow_base_url: str,
+    active_only: bool = False,
 ) -> list[Selection]:
     selections: list[Selection] = []
 
@@ -157,7 +167,9 @@ def _collect_selections(
 
         for site in sites:
             try:
-                channels = _pick_channels(client, site, project)
+                channels = _pick_channels(
+                    client, site, project, active_only=active_only
+                )
             except pu_api.PuAuthError:
                 raise
             except pu_api.PuHttpError as exc:
@@ -251,6 +263,25 @@ def run(opts: PipelineOptions | None = None) -> int:
 
     print(f"[INFO] API base URL:      {base_url}")
     print(f"[INFO] Dataflow base URL: {dataflow_base_url}")
+    remaining = pu_session.session_remaining_minutes()
+    if remaining is not None:
+        if remaining < 0:
+            print(
+                "[WARN] Dataflow session cookie "
+                f"{pu_session.format_remaining(remaining)}; requests may "
+                "fail with 401/403. Re-login in the GUI first."
+            )
+        elif remaining < pu_session.session_warn_minutes():
+            print(
+                "[WARN] Dataflow session cookie "
+                f"{pu_session.format_remaining(remaining)}; it may expire "
+                "during a long run."
+            )
+        else:
+            print(
+                "[INFO] Dataflow session cookie "
+                f"{pu_session.format_remaining(remaining)}."
+            )
     if opts.rulebox_stages:
         stages_text = " + ".join(opts.rulebox_stages)
         attrs_text = ""
@@ -271,7 +302,9 @@ def run(opts: PipelineOptions | None = None) -> int:
 
     # -- selection ------------------------------------------------------
     try:
-        selections = _collect_selections(client, dataflow_base_url)
+        selections = _collect_selections(
+            client, dataflow_base_url, active_only=opts.active_only
+        )
     except pu_api.PuAuthError as exc:
         print(f"[ERROR] {redact_token(str(exc))}", file=sys.stderr)
         return 1

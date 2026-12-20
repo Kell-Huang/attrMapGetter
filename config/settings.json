@@ -50,10 +50,12 @@
     "saved_login_file": "config/saved_login.json",
     "out_dir": "output",
     "login_debug_file": "output/_login_debug.html",
-    "style_file": "style.qss"
+    "style_file": "style.qss",
+    "ui_state_file": "config/ui_state.ini"
   },
   "login": {
-    "max_steps": 16
+    "max_steps": 16,
+    "session_warn_minutes": 10
   },
   "validation": {
     "page_markers": ["source-columns", "intermediate-columns"]

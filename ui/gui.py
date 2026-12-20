@@ -32,13 +32,16 @@ from .theme import (
     _app_icon,
     _build_message_box,
     _information,
+    _information_with_actions,
     _load_stylesheet,
     _login_animations_enabled,
     _question,
     _set_tracking,
     _set_windows_app_user_model_id,
     _show_message,
+    _show_message_with_actions,
     _warning,
+    _warning_with_actions,
 )
 from .widgets import (
     _LoginBrandPanel,
@@ -66,6 +69,7 @@ __all__ = [
     "_app_icon",
     "_build_message_box",
     "_information",
+    "_information_with_actions",
     "_load_stylesheet",
     "_login_animations_enabled",
     "_make_card",
@@ -75,7 +79,9 @@ __all__ = [
     "_set_tracking",
     "_set_windows_app_user_model_id",
     "_show_message",
+    "_show_message_with_actions",
     "_warning",
+    "_warning_with_actions",
 ]
 
 

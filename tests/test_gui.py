@@ -14,7 +14,11 @@ try:
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import (
+        QApplication,
+        QMessageBox,
+        QTreeWidgetItem,
+    )
 
     from ui import gui, main_window
 
@@ -22,7 +26,13 @@ try:
 except Exception:  # noqa: BLE001
     HAS_GUI = False
 
-from core.models import ChannelResult, PipelineOptions
+from core.models import (
+    Channel,
+    ChannelResult,
+    PipelineOptions,
+    Project,
+    Site,
+)
 
 
 @unittest.skipUnless(HAS_GUI, "PySide6 / offscreen GUI not available")
@@ -39,6 +49,23 @@ class GuiOptionTests(unittest.TestCase):
         bootstrap = mock.patch.object(gui.AttrMapGetterWindow, "_bootstrap")
         bootstrap.start()
         self.addCleanup(bootstrap.stop)
+        # Isolate tests from a developer's saved config/ui_state.ini.
+        load_state = mock.patch.object(
+            main_window, "load_ui_state", return_value=main_window.UiState()
+        )
+        load_state.start()
+        self.addCleanup(load_state.stop)
+        save_state = mock.patch.object(main_window, "save_ui_state")
+        save_state.start()
+        self.addCleanup(save_state.stop)
+        # Do not let the developer's real pu_auth.json expiry pop dialogs.
+        session_expiry = mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=None,
+        )
+        session_expiry.start()
+        self.addCleanup(session_expiry.stop)
 
     def _window(self, opts: PipelineOptions | None = None):
         window = gui.AttrMapGetterWindow(opts)
@@ -244,14 +271,20 @@ class GuiOptionTests(unittest.TestCase):
             error="ERROR: cancelled",
         )
         calls: list[tuple[str, str]] = []
+        actions: list[list] = []
+
+        def reply(parent, title, msg, action_list):
+            actions.append(action_list)
+            calls.append((title, msg))
+            return None
+
         with mock.patch.object(
-            main_window,
-            "_information",
-            side_effect=lambda parent, title, msg: calls.append((title, msg)),
+            main_window, "_information_with_actions", side_effect=reply
         ):
             window._on_succeeded([ok, cancelled], [self.tmp / "report.xlsx"])
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], "Cancelled")
+        self.assertEqual(actions, [[("open", "Open reports folder")]])
         self.assertIn("1 channel(s) cancelled", calls[0][1])
         self.assertNotIn("failed", calls[0][1].lower())
         self.assertIn("cancelled", window._status_value.text())
@@ -267,6 +300,520 @@ class GuiOptionTests(unittest.TestCase):
         self.assertIn("Run cancelled", calls[0][1])
         warning.assert_not_called()
         self.assertEqual(window._status_value.text(), "Cancelled")
+
+    def test_result_dialog_opens_reports_folder(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        reports_dir = self.tmp / "reports"
+        reports_dir.mkdir()
+        window._active_reports_dir = reports_dir
+        ok = ChannelResult(
+            selection=make_selection("500", channel_name="Feed OK"),
+            rows=[["Imp", "R", "Inter", "Main Source"]],
+            has_export=False,
+        )
+        failed = ChannelResult(
+            selection=make_selection("501", channel_name="Feed Bad"),
+            error="HTTP 500",
+        )
+        opened: list[Path] = []
+
+        def open_folder(path):
+            opened.append(path)
+            return True
+
+        with mock.patch.object(
+            main_window,
+            "_information_with_actions",
+            return_value="open",
+        ) as info, mock.patch.object(
+            main_window, "_open_local_folder", side_effect=open_folder
+        ):
+            window._on_succeeded([ok], [reports_dir / "Feed OK__20261220.xlsx"])
+        self.assertEqual(info.call_count, 1)
+        self.assertEqual(
+            info.call_args.args[3], [("open", "Open reports folder")]
+        )
+        self.assertEqual(opened, [reports_dir])
+
+        opened.clear()
+        with mock.patch.object(
+            main_window,
+            "_warning_with_actions",
+            return_value="open",
+        ) as warning, mock.patch.object(
+            main_window, "_open_local_folder", side_effect=open_folder
+        ):
+            window._on_succeeded([failed], [])
+        self.assertEqual(warning.call_count, 1)
+        self.assertEqual(
+            warning.call_args.args[3], [("open", "Open reports folder")]
+        )
+        self.assertEqual(opened, [reports_dir])
+
+    def test_open_reports_folder_handles_missing_and_failed_open(self) -> None:
+        window = self._window()
+        warnings: list[tuple[str, str]] = []
+
+        def record(parent, title, msg):
+            warnings.append((title, msg))
+
+        missing = self.tmp / "missing"
+        with mock.patch.object(
+            main_window, "_warning", side_effect=record
+        ), mock.patch.object(main_window, "_open_local_folder") as opener:
+            window._open_reports_folder(missing)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("does not exist", warnings[0][1])
+        opener.assert_not_called()
+
+        existing = self.tmp / "reports"
+        existing.mkdir()
+        warnings.clear()
+        with mock.patch.object(
+            main_window, "_warning", side_effect=record
+        ), mock.patch.object(
+            main_window, "_open_local_folder", return_value=False
+        ):
+            window._open_reports_folder(existing)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(str(existing), warnings[0][1])
+
+    def test_search_is_debounced_and_notes_loaded_nodes_only(self) -> None:
+        window = self._window()
+        self.assertIn("loaded", window._search_edit.placeholderText().lower())
+        tooltip = window._search_edit.toolTip().lower()
+        self.assertIn("loaded", tooltip)
+        self.assertIn("expand", tooltip)
+
+        tree = window._tree
+        project = QTreeWidgetItem(tree)
+        project.setText(0, "Alpha Project")
+        project.setData(0, Qt.UserRole, {"type": "project", "id": "p1"})
+        site = QTreeWidgetItem(project)
+        site.setText(0, "Beta Site")
+        site.setData(0, Qt.UserRole, {"type": "site", "id": "s1"})
+
+        window._search_edit.setText("alpha")
+        self.app.processEvents()
+        # Debounced: the tree is not filtered until the timer fires.
+        self.assertTrue(window._search_timer.isActive())
+        self.assertFalse(project.isHidden())
+        QTest.qWait(300)
+        self.assertFalse(project.isHidden())
+        self.assertTrue(site.isHidden())
+
+        window._search_edit.setText("zzz")
+        self.app.processEvents()
+        self.assertFalse(project.isHidden())
+        QTest.qWait(300)
+        self.assertTrue(project.isHidden())
+
+        window._search_edit.setText("")
+        QTest.qWait(300)
+        self.assertFalse(project.isHidden())
+        self.assertFalse(site.isHidden())
+
+    def test_refresh_checkbox_names_all_caches(self) -> None:
+        window = self._window()
+        self.assertEqual(
+            window._refresh_check.text(),
+            "Refresh all caches (HTML + Twig + rulebox)",
+        )
+        tip = window._refresh_check.toolTip().lower()
+        for word in ("html", "twig", "rulebox"):
+            self.assertIn(word, tip)
+
+    def test_saved_ui_state_is_restored_on_startup(self) -> None:
+        state = main_window.UiState(
+            out_dir=str(self.tmp / "saved_out"),
+            refresh=True,
+            group_by_site=False,
+            rulebox_enabled=True,
+            rulebox_intermediate=True,
+            rulebox_attrs="a, b",
+            rulebox_attr_match="broad",
+        )
+        with mock.patch.object(
+            main_window, "load_ui_state", return_value=state
+        ):
+            window = self._window()
+        self.assertEqual(window._out_edit.text(), str(self.tmp / "saved_out"))
+        self.assertTrue(window._refresh_check.isChecked())
+        self.assertFalse(window._group_site_check.isChecked())
+        self.assertTrue(window._rulebox_check.isChecked())
+        self.assertTrue(window._rulebox_inter_check.isChecked())
+        self.assertTrue(window._rulebox_inter_check.isEnabled())
+        self.assertEqual(window._rulebox_attrs_edit.text(), "a, b")
+        self.assertEqual(
+            window._rulebox_attr_match_combo.currentData(), "broad"
+        )
+
+    def test_cli_options_override_saved_state_only_when_non_default(self) -> None:
+        state = main_window.UiState(
+            out_dir=str(self.tmp / "saved_out"),
+            refresh=True,
+            group_by_site=True,
+            rulebox_enabled=True,
+            rulebox_attrs="saved",
+            rulebox_attr_match="exact",
+        )
+        with mock.patch.object(
+            main_window, "load_ui_state", return_value=state
+        ):
+            # A default PipelineOptions keeps the remembered card values.
+            restored = self._window(PipelineOptions())
+            self.assertEqual(
+                restored._out_edit.text(), str(self.tmp / "saved_out")
+            )
+            self.assertTrue(restored._refresh_check.isChecked())
+            self.assertEqual(restored._rulebox_attrs_edit.text(), "saved")
+
+            # Explicit non-default CLI values override them for this launch.
+            custom = self._window(
+                PipelineOptions(
+                    out_dir=self.tmp / "cli_out",
+                    group_by_site=False,
+                    rulebox_stages=("export",),
+                    rulebox_attrs=("x",),
+                    rulebox_attr_match="broad",
+                )
+            )
+        self.assertEqual(custom._out_edit.text(), str(self.tmp / "cli_out"))
+        self.assertTrue(custom._refresh_check.isChecked())
+        self.assertFalse(custom._group_site_check.isChecked())
+        self.assertTrue(custom._rulebox_check.isChecked())
+        self.assertFalse(custom._rulebox_inter_check.isChecked())
+        self.assertEqual(custom._rulebox_attrs_edit.text(), "x")
+        self.assertEqual(
+            custom._rulebox_attr_match_combo.currentData(), "broad"
+        )
+
+    def test_close_saves_ui_state(self) -> None:
+        window = self._window()
+        window._out_edit.setText(str(self.tmp / "my_out"))
+        window._refresh_check.setChecked(True)
+        window._group_site_check.setChecked(False)
+        window._rulebox_attrs_edit.setText("attr_a")
+        window._rulebox_attr_match_combo.setCurrentIndex(
+            window._rulebox_attr_match_combo.findData("broad")
+        )
+        captured: list = []
+        with mock.patch.object(
+            main_window, "save_ui_state", side_effect=captured.append
+        ):
+            window.show()
+            window.close()
+        self.assertEqual(len(captured), 1)
+        state = captured[0]
+        self.assertEqual(state.out_dir, str(self.tmp / "my_out"))
+        self.assertTrue(state.refresh)
+        self.assertFalse(state.group_by_site)
+        self.assertEqual(state.rulebox_attrs, "attr_a")
+        self.assertEqual(state.rulebox_attr_match, "broad")
+        self.assertFalse(state.geometry.isEmpty())
+        self.assertFalse(state.splitter_state.isEmpty())
+
+    def test_login_tooltip_and_log_show_session_expiry(self) -> None:
+        window = self._window()
+        window._session_ok = True
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=161,
+        ):
+            window._refresh_login_button()
+            self.assertIn(
+                "expires in 2h 41m", window._login_button.toolTip()
+            )
+            window._log_session_expiry()
+        self.assertIn(
+            "[INFO] Dataflow session cookie expires in 2h 41m.",
+            window._log_view.toPlainText(),
+        )
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=-10,
+        ):
+            window._refresh_login_button()
+            self.assertIn(
+                "expired 10 min ago", window._login_button.toolTip()
+            )
+            window._log_session_expiry()
+        log_text = window._log_view.toPlainText()
+        self.assertIn("[WARNING]", log_text)
+        self.assertIn("expired 10 min ago", log_text)
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=5,
+        ):
+            window._log_session_expiry()
+        self.assertIn(
+            "may expire during a long run", window._log_view.toPlainText()
+        )
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=None,
+        ):
+            window._refresh_login_button()
+        self.assertEqual(
+            window._login_button.toolTip(),
+            "Your session is active. Click to login again.",
+        )
+
+    def test_start_precheck_warns_when_session_expired_or_expiring(self) -> None:
+        window = self._window()
+        window._out_edit.setText(str(self.tmp))
+        collected = mock.Mock(return_value=[])
+        window._collect_selections = collected  # type: ignore[method-assign]
+
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=-10,
+        ), mock.patch.object(
+            main_window, "_question", return_value=QMessageBox.Cancel
+        ) as question:
+            window._on_start_clicked()
+        question.assert_called_once()
+        self.assertEqual(
+            question.call_args.args[1], "Session cookie expired"
+        )
+        collected.assert_not_called()
+
+        collected.reset_mock()
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=5,
+        ), mock.patch.object(
+            main_window, "_question", return_value=QMessageBox.No
+        ) as question, mock.patch.object(main_window, "_information") as info:
+            window._on_start_clicked()
+        self.assertEqual(
+            question.call_args.args[1], "Session cookie expiring soon"
+        )
+        collected.assert_called_once()
+        info.assert_called_once()
+
+        collected.reset_mock()
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=-1,
+        ), mock.patch.object(
+            main_window, "_question", return_value=QMessageBox.Yes
+        ), mock.patch.object(
+            window, "_on_login_clicked"
+        ) as login, mock.patch.object(window, "_refresh_start_enabled"):
+            window._on_start_clicked()
+        login.assert_called_once()
+        collected.assert_not_called()
+        self.assertFalse(window._session_ok)
+
+        collected.reset_mock()
+        with mock.patch.object(
+            main_window.pu_session,
+            "session_remaining_minutes",
+            return_value=120,
+        ), mock.patch.object(main_window, "_question") as question, mock.patch.object(
+            main_window, "_information"
+        ):
+            window._on_start_clicked()
+        question.assert_not_called()
+        collected.assert_called_once()
+
+    def test_failed_dialog_lists_failures_and_retries_only_failed(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        opts = PipelineOptions(out_dir=self.tmp)
+        window._active_run_options = opts
+        window._active_reports_dir = opts.report_dir
+        reports_dir = opts.report_dir
+        reports_dir.mkdir(parents=True)
+        ok = ChannelResult(
+            selection=make_selection("500", channel_name="Feed OK"),
+            rows=[["Imp", "R", "Inter", "Main Source"]],
+            has_export=False,
+        )
+        failed = ChannelResult(
+            selection=make_selection("501", channel_name="Feed Bad"),
+            error="HTTP 500 from overview",
+        )
+        dialogs: list[tuple[str, str, list]] = []
+
+        def reply(parent, title, msg, actions):
+            dialogs.append((title, msg, actions))
+            return "retry"
+
+        with mock.patch.object(
+            main_window, "_information_with_actions", side_effect=reply
+        ), mock.patch.object(window, "_begin_pipeline") as begin:
+            window._on_succeeded(
+                [ok, failed], [reports_dir / "Feed OK__20261220.xlsx"]
+            )
+            self.app.processEvents()
+        self.assertEqual(dialogs[0][0], "Reports ready")
+        msg = dialogs[0][1]
+        self.assertIn("1 channel(s) failed", msg)
+        self.assertIn("Feed Bad (501): HTTP 500 from overview", msg)
+        actions = dialogs[0][2]
+        self.assertEqual(
+            [label for _key, label in actions],
+            ["Retry failed", "Open reports folder"],
+        )
+        begin.assert_called_once()
+        args, kwargs = begin.call_args
+        self.assertEqual([s.channel_id for s in args[0]], ["501"])
+        self.assertIs(args[1], opts)
+        self.assertTrue(kwargs.get("retry"))
+
+    def test_all_failed_dialog_offers_retry_and_all_failed_logs_list(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        opts = PipelineOptions(out_dir=self.tmp)
+        window._active_run_options = opts
+        window._active_reports_dir = opts.report_dir
+        failed = ChannelResult(
+            selection=make_selection("502", channel_name="Feed Broken"),
+            error="HTTP 403 forbidden",
+        )
+        dialogs: list[tuple[str, str, list]] = []
+
+        def reply(parent, title, msg, actions):
+            dialogs.append((title, msg, actions))
+            return "retry"
+
+        # Error contains 403, so the auth question also appears; answer No.
+        with mock.patch.object(
+            main_window, "_question", return_value=QMessageBox.No
+        ), mock.patch.object(
+            main_window, "_warning_with_actions", side_effect=reply
+        ), mock.patch.object(window, "_begin_pipeline") as begin:
+            window._on_succeeded([failed], [])
+            self.app.processEvents()
+        self.assertEqual(dialogs[0][0], "All channels failed")
+        self.assertIn("Feed Broken (502): HTTP 403 forbidden", dialogs[0][1])
+        self.assertEqual(
+            [label for _key, label in dialogs[0][2]],
+            ["Retry failed", "Open reports folder"],
+        )
+        begin.assert_called_once()
+        self.assertEqual(begin.call_args.args[0][0].channel_id, "502")
+        self.assertTrue(begin.call_args.kwargs.get("retry"))
+
+    def test_retry_waits_for_worker_finished_when_still_running(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        opts = PipelineOptions(out_dir=self.tmp)
+        window._active_run_options = opts
+        window._active_reports_dir = opts.report_dir
+        failed = ChannelResult(
+            selection=make_selection("503", channel_name="Feed Late"),
+            error="timeout",
+        )
+        window._worker = mock.Mock()  # worker still seen as running
+        with mock.patch.object(
+            main_window,
+            "_warning_with_actions",
+            return_value="retry",
+        ), mock.patch.object(window, "_begin_pipeline") as begin:
+            window._on_succeeded([failed], [])
+            self.app.processEvents()
+            begin.assert_not_called()
+            self.assertIsNotNone(window._pending_retry)
+            window._on_worker_finished()
+            self.app.processEvents()
+        begin.assert_called_once()
+        self.assertTrue(begin.call_args.kwargs.get("retry"))
+
+    def test_format_failed_channels_caps_entries_and_error_length(self) -> None:
+        from tests import make_selection
+
+        results = [
+            ChannelResult(
+                selection=make_selection(
+                    str(600 + i), channel_name=f"Feed {i}"
+                ),
+                error="x" * 300 if i == 0 else "boom",
+            )
+            for i in range(12)
+        ]
+        text = main_window._format_failed_channels(results)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 11)
+        self.assertEqual(lines[0], "  - Feed 0 (600): " + "x" * 159 + "…")
+        self.assertEqual(lines[-1], "  … (+2 more; see _errors.xlsx)")
+
+    def test_open_local_folder_resolves_relative_path(self) -> None:
+        from ui import theme
+
+        with mock.patch.object(
+            theme.QDesktopServices, "openUrl", return_value=True
+        ) as open_url:
+            self.assertTrue(
+                main_window._open_local_folder(Path("relative") / "dir")
+            )
+        url = open_url.call_args.args[0]
+        opened = Path(url.toLocalFile())
+        self.assertTrue(opened.is_absolute())
+        self.assertEqual(opened.resolve(), (Path("relative") / "dir").resolve())
+
+    def test_message_with_actions_returns_clicked_action_key(self) -> None:
+        from ui import theme
+
+        fake = mock.MagicMock()
+        fake.addButton.side_effect = lambda label, _role: f"btn:{label}"
+        fake.clickedButton.return_value = "btn:Retry failed"
+        actions = [("retry", "Retry failed"), ("open", "Open reports folder")]
+        with mock.patch.object(
+            theme, "_build_message_box", return_value=fake
+        ) as builder:
+            self.assertEqual(
+                theme._information_with_actions(None, "T", "M", actions),
+                "retry",
+            )
+        builder.assert_called_once_with(
+            None,
+            gui.QMessageBox.Information,
+            "T",
+            "M",
+            gui.QMessageBox.Ok,
+            gui.QMessageBox.Ok,
+        )
+        self.assertEqual(fake.addButton.call_count, 2)
+        fake.addButton.assert_any_call(
+            "Retry failed", gui.QMessageBox.ActionRole
+        )
+        fake.addButton.assert_any_call(
+            "Open reports folder", gui.QMessageBox.ActionRole
+        )
+        fake.exec.assert_called_once_with()
+
+        # Clicking Ok (a standard button not in the map) returns None.
+        fake.clickedButton.return_value = object()
+        with mock.patch.object(theme, "_build_message_box", return_value=fake):
+            self.assertIsNone(
+                theme._information_with_actions(None, "T", "M", actions)
+            )
+
+        fake.clickedButton.return_value = None
+        with mock.patch.object(
+            theme, "_build_message_box", return_value=fake
+        ) as warning_builder:
+            self.assertIsNone(
+                theme._warning_with_actions(None, "T", "M", actions)
+            )
+        self.assertEqual(
+            warning_builder.call_args.args[1], gui.QMessageBox.Warning
+        )
 
     def test_rulebox_progress_updates_bar_status_and_log(self) -> None:
         window = self._window()
@@ -653,6 +1200,503 @@ class GuiOptionTests(unittest.TestCase):
         self.assertEqual(box.text(), "Something failed")
         self.assertEqual(box.icon(), gui.QMessageBox.Warning)
 
+    def test_options_card_has_reload_and_cache_buttons(self) -> None:
+        window = self._window()
+        self.assertIn("settings.json", window._reload_config_button.toolTip())
+        self.assertIn("cached", window._cache_button.toolTip().lower())
+        style = (Path(__file__).resolve().parent.parent / "style.qss").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("QDialog#cacheDialog", style)
+
+    def test_reload_config_updates_defaults_and_logs_changes(self) -> None:
+        import copy
+
+        old = main_window.pu_settings.load_settings()
+        new = copy.deepcopy(old)
+        new["paths"]["out_dir"] = str(self.tmp / "new_out")
+        new["report"]["group_by_site"] = False
+        window = self._window()
+        with mock.patch.object(
+            main_window.pu_settings, "snapshot_settings", return_value=old
+        ), mock.patch.object(
+            main_window.pu_settings, "reload_settings", return_value=new
+        ) as reload_mock, mock.patch.object(
+            main_window, "_information"
+        ) as info:
+            window._on_reload_config_clicked()
+        reload_mock.assert_called_once_with()
+        self.assertEqual(window._out_edit.text(), str(self.tmp / "new_out"))
+        self.assertFalse(window._group_site_check.isChecked())
+        title = info.call_args.args[1]
+        text = info.call_args.args[2]
+        self.assertEqual(title, "Config reloaded")
+        self.assertIn("paths.out_dir", text)
+        self.assertIn("report.group_by_site", text)
+        self.assertIn("Output dir default updated", text)
+        self.assertIn("site subfolders default updated to off", text)
+        log_text = window._log_view.toPlainText()
+        self.assertIn("Settings reloaded (2 change(s))", log_text)
+
+    def test_reload_config_keeps_custom_out_dir(self) -> None:
+        import copy
+
+        old = main_window.pu_settings.load_settings()
+        new = copy.deepcopy(old)
+        new["paths"]["out_dir"] = str(self.tmp / "new_out")
+        window = self._window()
+        custom = str(self.tmp / "custom_out")
+        window._out_edit.setText(custom)
+        with mock.patch.object(
+            main_window.pu_settings, "snapshot_settings", return_value=old
+        ), mock.patch.object(
+            main_window.pu_settings, "reload_settings", return_value=new
+        ), mock.patch.object(
+            main_window, "_information"
+        ) as info:
+            window._on_reload_config_clicked()
+        self.assertEqual(window._out_edit.text(), custom)
+        self.assertIn("Output dir kept as", info.call_args.args[2])
+
+    def test_reload_config_error_keeps_settings_and_warns(self) -> None:
+        window = self._window()
+        before = window._out_edit.text()
+        error = main_window.pu_settings.SettingsError(
+            "Invalid JSON in settings.json: bad"
+        )
+        with mock.patch.object(
+            main_window.pu_settings, "snapshot_settings", return_value={}
+        ), mock.patch.object(
+            main_window.pu_settings, "reload_settings", side_effect=error
+        ), mock.patch.object(main_window, "_warning") as warn:
+            window._on_reload_config_clicked()
+        warn.assert_called_once()
+        self.assertEqual(warn.call_args.args[1], "Config reload failed")
+        self.assertIn("previous settings remain active", warn.call_args.args[2])
+        self.assertIn("Invalid JSON", warn.call_args.args[2])
+        self.assertEqual(window._out_edit.text(), before)
+        self.assertIn(
+            "Config reload failed", window._log_view.toPlainText()
+        )
+
+    def test_reload_config_blocked_while_task_running(self) -> None:
+        window = self._window()
+        window._worker = mock.Mock()
+        with mock.patch.object(main_window, "_warning") as warn, mock.patch.object(
+            main_window.pu_settings, "reload_settings"
+        ) as reload_mock:
+            window._on_reload_config_clicked()
+        reload_mock.assert_not_called()
+        self.assertEqual(warn.call_args.args[1], "Cannot reload config")
+
+        window._worker = None
+        window._fetching_worker = True
+        with mock.patch.object(main_window, "_warning") as warn, mock.patch.object(
+            main_window.pu_settings, "reload_settings"
+        ) as reload_mock:
+            window._on_reload_config_clicked()
+        reload_mock.assert_not_called()
+        self.assertEqual(warn.call_args.args[1], "Cannot reload config")
+
+    def test_reload_config_rebuilds_api_client_when_hosts_change(self) -> None:
+        import copy
+
+        old = main_window.pu_settings.load_settings()
+        new = copy.deepcopy(old)
+        new["hosts"]["api_base_url"] = "https://api.example.test"
+        new["hosts"]["dataflow_base_url"] = "https://df.example.test"
+        window = self._window()
+        window._credentials = {
+            "token": "old",
+            "base_url": old["hosts"]["api_base_url"],
+            "dataflow_base_url": old["hosts"]["dataflow_base_url"],
+        }
+        window._client = mock.Mock()
+        creds = {
+            "token": "new-token",
+            "base_url": "https://api.example.test",
+            "dataflow_base_url": "https://df.example.test",
+        }
+        with mock.patch.object(
+            main_window.pu_settings, "snapshot_settings", return_value=old
+        ), mock.patch.object(
+            main_window.pu_settings, "reload_settings", return_value=new
+        ), mock.patch.object(
+            main_window, "load_credentials", return_value=creds
+        ), mock.patch.object(
+            main_window, "_information"
+        ) as info:
+            window._on_reload_config_clicked()
+        self.assertEqual(window._base_url, "https://api.example.test")
+        self.assertEqual(window._dataflow_base_url, "https://df.example.test")
+        self.assertIsInstance(window._client, main_window.pu_api.PuApiClient)
+        text = info.call_args.args[2]
+        self.assertIn("API client reloaded", text)
+        self.assertIn(
+            "Dataflow base URL is now https://df.example.test", text
+        )
+
+    def test_reload_config_starts_project_load_when_client_was_missing(
+        self,
+    ) -> None:
+        import copy
+
+        old = main_window.pu_settings.load_settings()
+        new = copy.deepcopy(old)
+        new["hosts"]["api_base_url"] = "https://api.example.test"
+        window = self._window()
+        self.assertIsNone(window._client)
+        creds = {
+            "token": "new-token",
+            "base_url": "https://api.example.test",
+            "dataflow_base_url": old["hosts"]["dataflow_base_url"],
+        }
+        with mock.patch.object(
+            main_window.pu_settings, "snapshot_settings", return_value=old
+        ), mock.patch.object(
+            main_window.pu_settings, "reload_settings", return_value=new
+        ), mock.patch.object(
+            main_window, "load_credentials", return_value=creds
+        ), mock.patch.object(
+            main_window.AttrMapGetterWindow, "_load_projects"
+        ) as load_projects, mock.patch.object(
+            main_window, "_information"
+        ) as info:
+            window._on_reload_config_clicked()
+        load_projects.assert_called_once_with()
+        self.assertIsNotNone(window._client)
+        self.assertIn(
+            "Loading projects with the new client",
+            info.call_args.args[2],
+        )
+
+    def test_reload_config_rechecks_auth_file_when_path_changes(self) -> None:
+        import copy
+
+        old = main_window.pu_settings.load_settings()
+        new = copy.deepcopy(old)
+        new["paths"]["auth_file"] = "custom_auth.json"
+        window = self._window()
+        window._session_ok = True
+        with mock.patch.object(
+            main_window.pu_settings, "snapshot_settings", return_value=old
+        ), mock.patch.object(
+            main_window.pu_settings, "reload_settings", return_value=new
+        ), mock.patch.object(
+            main_window.pu_session, "session_exists", return_value=False
+        ) as exists, mock.patch.object(
+            main_window, "_information"
+        ) as info:
+            window._on_reload_config_clicked()
+        exists.assert_called_once_with()
+        self.assertFalse(window._session_ok)
+        text = info.call_args.args[2]
+        self.assertIn("Auth file is now", text)
+        self.assertIn("missing; click Login", text)
+
+    def test_open_cache_manager_passes_current_out_dir_and_logs_clears(
+        self,
+    ) -> None:
+        window = self._window()
+        window._out_edit.setText(str(self.tmp / "cache_out"))
+        fake_dialog = mock.Mock()
+        fake_dialog.exec.return_value = 0
+        with mock.patch.object(
+            main_window, "CacheManagerDialog", return_value=fake_dialog
+        ) as dialog_cls:
+            window._on_open_cache_manager_clicked()
+        self.assertIs(dialog_cls.call_args.args[0], window)
+        self.assertEqual(dialog_cls.call_args.args[1], self.tmp / "cache_out")
+        kwargs = dialog_cls.call_args.kwargs
+        self.assertFalse(kwargs["is_busy"]())
+        window._worker = mock.Mock()
+        self.assertTrue(kwargs["is_busy"]())
+        kwargs["on_cleared"]("Cleared 2 file(s) (1.0 KB).")
+        self.assertIn("Cleared 2 file(s)", window._log_view.toPlainText())
+        fake_dialog.exec.assert_called_once_with()
+        fake_dialog.deleteLater.assert_called_once_with()
+
+    @staticmethod
+    def _channels():
+        def make(cid: str, name: str, fmt: str, active: bool) -> Channel:
+            return Channel(
+                id=cid,
+                name=name,
+                site_id="s1",
+                site_name="Site One",
+                project_id="p1",
+                project_name="Alpha Project",
+                url=f"https://example.test/{cid}.{fmt}",
+                fmt=fmt,
+                active=active,
+            )
+
+        return [
+            make("c1", "Main feed", "csv", True),
+            make("c2", "Legacy XML", "xml", False),
+            make("c3", "Promo feed", "csv", True),
+        ]
+
+    def _seed_channels(self, window):
+        project = Project(id="p1", name="Alpha Project")
+        site = Site(id="s1", title="Site One", project_id="p1")
+        window._dataflow_base_url = "https://df.example"
+        window._on_projects_loaded([project])
+        project_item = window._tree.topLevelItem(0)
+        window._populate_sites(project_item, project, [site])
+        site_item = project_item.child(0)
+        window._populate_channels(site_item, site, self._channels())
+        items = {}
+        for i in range(site_item.childCount()):
+            child = site_item.child(i)
+            info = child.data(0, Qt.UserRole) or {}
+            items[info.get("id")] = child
+        return project_item, site_item, items
+
+    def test_active_only_chip_is_wired_and_defaults_off(self) -> None:
+        window = self._window()
+        button = window._active_only_button
+        self.assertEqual(button.objectName(), "scopeSwitch")
+        self.assertEqual(button.text(), "ACTIVE ONLY")
+        self.assertTrue(button.isCheckable())
+        self.assertFalse(button.isChecked())
+        self.assertFalse(button.icon().isNull())
+        self.assertIn("active", button.accessibleName().lower())
+        tip = button.toolTip().lower()
+        self.assertIn("inactive", tip)
+        self.assertIn("hidden", tip)
+        self.assertEqual(
+            window._tree_hint.text(), main_window.DEFAULT_TREE_HINT
+        )
+        root = Path(__file__).resolve().parent.parent
+        style = (root / "style.qss").read_text(encoding="utf-8")
+        self.assertIn("QPushButton#scopeSwitch", style)
+        self.assertIn("QPushButton#scopeSwitch:checked", style)
+        for name in ("lamp_off.svg", "lamp_on.svg"):
+            self.assertTrue((root / "ui" / "icons" / name).exists())
+
+    def test_active_only_hides_inactive_and_updates_hint(self) -> None:
+        window = self._window()
+        project_item, site_item, items = self._seed_channels(window)
+        self.assertFalse(items["c2"].isHidden())
+        off_img = window._active_only_button.icon().pixmap(8, 8).toImage()
+
+        window._active_only_button.setChecked(True)
+        self.app.processEvents()
+        self.assertTrue(items["c2"].isHidden())
+        self.assertFalse(items["c1"].isHidden())
+        self.assertFalse(items["c3"].isHidden())
+        self.assertFalse(site_item.isHidden())
+        self.assertFalse(project_item.isHidden())
+        on_img = window._active_only_button.icon().pixmap(8, 8).toImage()
+        self.assertNotEqual(on_img, off_img)
+        self.assertEqual(
+            window._tree_hint.text(),
+            "Active only: 1 inactive channel hidden and excluded "
+            "from the run.",
+        )
+
+        window._active_only_button.setChecked(False)
+        self.app.processEvents()
+        self.assertFalse(items["c2"].isHidden())
+        self.assertEqual(
+            window._tree_hint.text(), main_window.DEFAULT_TREE_HINT
+        )
+        self.assertEqual(
+            window._active_only_button.icon().pixmap(8, 8).toImage(),
+            off_img,
+        )
+
+    def test_active_only_combines_with_search(self) -> None:
+        window = self._window()
+        project_item, site_item, items = self._seed_channels(window)
+        window._active_only_button.setChecked(True)
+
+        window._search_edit.setText("legacy")
+        QTest.qWait(300)
+        self.assertTrue(items["c2"].isHidden())
+        self.assertTrue(site_item.isHidden())
+        self.assertTrue(project_item.isHidden())
+
+        window._search_edit.setText("main")
+        QTest.qWait(300)
+        self.assertFalse(items["c1"].isHidden())
+        self.assertTrue(items["c2"].isHidden())
+        self.assertTrue(items["c3"].isHidden())
+        self.assertFalse(site_item.isHidden())
+        self.assertTrue(site_item.isExpanded())
+
+        # Clearing the search must not reveal hidden inactive channels.
+        window._search_edit.setText("")
+        QTest.qWait(300)
+        self.assertFalse(items["c1"].isHidden())
+        self.assertTrue(items["c2"].isHidden())
+        self.assertFalse(items["c3"].isHidden())
+
+        window._active_only_button.setChecked(False)
+        self.assertFalse(items["c2"].isHidden())
+
+    def test_active_only_hides_channels_loaded_after_toggle(self) -> None:
+        window = self._window()
+        window._active_only_button.setChecked(True)
+        self.assertEqual(
+            window._tree_hint.text(),
+            "Active only: no inactive channels loaded.",
+        )
+        _project, _site, items = self._seed_channels(window)
+        self.assertTrue(items["c2"].isHidden())
+        self.assertFalse(items["c1"].isHidden())
+        self.assertEqual(
+            window._tree_hint.text(),
+            "Active only: 1 inactive channel hidden and excluded "
+            "from the run.",
+        )
+
+    def test_active_only_excludes_checked_inactive_without_clearing_checks(
+        self,
+    ) -> None:
+        window = self._window()
+        _project, site_item, items = self._seed_channels(window)
+        site_item.setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        for cid in ("c1", "c2", "c3"):
+            self.assertEqual(items[cid].checkState(0), Qt.Checked)
+        self.assertEqual(
+            [s.channel_id for s in window._collect_selections()],
+            ["c1", "c2", "c3"],
+        )
+
+        window._active_only_button.setChecked(True)
+        self.app.processEvents()
+        self.assertEqual(
+            [s.channel_id for s in window._collect_selections()],
+            ["c1", "c3"],
+        )
+        self.assertEqual(window._count_skipped_inactive_checked(), 1)
+        # Lens semantics: the hidden row keeps its check state.
+        self.assertEqual(items["c2"].checkState(0), Qt.Checked)
+
+        window._active_only_button.setChecked(False)
+        self.app.processEvents()
+        self.assertEqual(
+            [s.channel_id for s in window._collect_selections()],
+            ["c1", "c2", "c3"],
+        )
+        self.assertEqual(window._count_skipped_inactive_checked(), 0)
+
+    def test_start_with_active_only_passes_only_active_channels(self) -> None:
+        window = self._window()
+        window._session_ok = True
+        window._client = mock.Mock()
+        window._out_edit.setText(str(self.tmp))
+        _project, site_item, _items = self._seed_channels(window)
+        site_item.setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        window._active_only_button.setChecked(True)
+
+        captured: list = []
+        window._begin_pipeline = lambda selections, opts: captured.append(
+            (selections, opts)
+        )
+        window._on_start_clicked()
+        self.assertEqual(len(captured), 1)
+        selections, _opts = captured[0]
+        self.assertEqual(
+            [s.channel_id for s in selections], ["c1", "c3"]
+        )
+
+    def test_begin_pipeline_logs_skipped_inactive_channels(self) -> None:
+        window = self._window()
+        _project, site_item, _items = self._seed_channels(window)
+        site_item.setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        window._active_only_button.setChecked(True)
+        selections = window._collect_selections()
+        self.assertEqual(
+            [s.channel_id for s in selections], ["c1", "c3"]
+        )
+        with mock.patch.object(main_window, "PipelineWorker") as worker_cls:
+            window._begin_pipeline(
+                selections, PipelineOptions(out_dir=self.tmp)
+            )
+        worker_cls.return_value.start.assert_called_once_with()
+        log = window._log_view.toPlainText()
+        self.assertIn("Active only: skipped 1 inactive channel.", log)
+        self.assertIn("Starting pipeline: 2 channel(s)", log)
+
+    def test_fetch_unloaded_selections_skips_inactive_when_active_only(
+        self,
+    ) -> None:
+        window = self._window()
+        project = Project(id="p1", name="Alpha Project")
+        site = Site(id="s1", title="Site One", project_id="p1")
+        client = mock.MagicMock()
+        client.list_sites.return_value = [site]
+        client.list_channels.return_value = self._channels()
+        window._client = client
+        window._dataflow_base_url = "https://df.example"
+
+        by_project = window._fetch_unloaded_selections(
+            [], [project], [], None, True
+        )
+        self.assertEqual(
+            [s.channel_id for s in by_project], ["c1", "c3"]
+        )
+        unfiltered = window._fetch_unloaded_selections(
+            [], [], [(site, project)], None, False
+        )
+        self.assertEqual(
+            [s.channel_id for s in unfiltered], ["c1", "c2", "c3"]
+        )
+        by_site = window._fetch_unloaded_selections(
+            [], [], [(site, project)], None, True
+        )
+        self.assertEqual([s.channel_id for s in by_site], ["c1", "c3"])
+
+    def test_active_only_is_restored_and_saved_with_ui_state(self) -> None:
+        state = main_window.UiState(active_only=True)
+        with mock.patch.object(
+            main_window, "load_ui_state", return_value=state
+        ):
+            window = self._window()
+        self.assertTrue(window._active_only_button.isChecked())
+        self.assertEqual(
+            window._tree_hint.text(),
+            "Active only: no inactive channels loaded.",
+        )
+        captured: list = []
+        with mock.patch.object(
+            main_window, "save_ui_state", side_effect=captured.append
+        ):
+            window.show()
+            window.close()
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].active_only)
+
+    def test_cli_active_only_overrides_only_remembered_off_state(self) -> None:
+        with mock.patch.object(
+            main_window, "load_ui_state", return_value=main_window.UiState()
+        ):
+            window = self._window(PipelineOptions(active_only=True))
+        self.assertTrue(window._active_only_button.isChecked())
+
+        remembered = main_window.UiState(active_only=True)
+        with mock.patch.object(
+            main_window, "load_ui_state", return_value=remembered
+        ):
+            kept = self._window(PipelineOptions())
+        self.assertTrue(kept._active_only_button.isChecked())
+
+    def test_options_action_buttons_leave_text_slack(self) -> None:
+        window = self._window()
+        for button in (
+            window._reload_config_button,
+            window._cache_button,
+        ):
+            self.assertGreaterEqual(
+                button.minimumWidth(), button.sizeHint().width() + 12
+            )
+
     def test_gui_split_modules_and_legacy_reexports(self) -> None:
         from core.version import APP_VERSION
         from ui import login, theme, widgets, worker
@@ -664,12 +1708,192 @@ class GuiOptionTests(unittest.TestCase):
         self.assertIs(gui._MainHeaderBand, widgets._MainHeaderBand)
         self.assertIs(gui._LoginBrandPanel, widgets._LoginBrandPanel)
         self.assertIs(gui._question, theme._question)
+        self.assertIs(
+            gui._information_with_actions, theme._information_with_actions
+        )
+        self.assertIs(gui._warning_with_actions, theme._warning_with_actions)
         self.assertIs(gui._load_stylesheet, theme._load_stylesheet)
         self.assertEqual(gui.run.__module__, "ui.gui")
         self.assertEqual(gui.AttrMapGetterWindow.__module__, "ui.main_window")
         self.assertEqual(gui.LoginDialog.__module__, "ui.login")
         self.assertEqual(gui._MainHeaderBand.__module__, "ui.widgets")
         self.assertEqual(gui.APP_VERSION, APP_VERSION)
+
+
+@unittest.skipUnless(HAS_GUI, "PySide6 / offscreen GUI not available")
+class CacheDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+        gui._load_stylesheet(cls.app)
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="amg_cache_gui_"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True)
+        )
+        self.out_dir = self.tmp / "output"
+
+    def _write(self, relative: str, content: str = "x") -> Path:
+        path = self.out_dir / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def _dialog(self, **kwargs):
+        from ui.cache_dialog import CacheManagerDialog
+
+        dialog = CacheManagerDialog(None, self.out_dir, **kwargs)
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def test_dialog_lists_stats_and_clears_selected(self) -> None:
+        from ui import cache_dialog
+
+        self._write("html/a.txt", "1234")
+        self._write("html/b.txt", "56")
+        self._write("cache/twig/export/1.json", "{}")
+        self._write("cache/rulebox/export/1.json", "{}")
+        self._write("reports/keep.xlsx", "r")
+        cleared: list[str] = []
+        dialog = self._dialog(on_cleared=cleared.append)
+        self.assertEqual(dialog._file_labels["html"].text(), "2")
+        self.assertEqual(dialog._size_labels["html"].text(), "6 B")
+        self.assertEqual(dialog._file_labels["twig"].text(), "1")
+        self.assertEqual(dialog._file_labels["rulebox"].text(), "1")
+        self.assertIn("4 file(s)", dialog._summary_label.text())
+        self.assertEqual(dialog.selected_keys(), ["html", "twig", "rulebox"])
+
+        dialog._checks["twig"].setChecked(False)
+        self.assertEqual(dialog.selected_keys(), ["html", "rulebox"])
+        with mock.patch.object(
+            cache_dialog, "_question", return_value=QMessageBox.Yes
+        ) as question, mock.patch.object(cache_dialog, "_warning") as warn:
+            dialog._on_clear_clicked()
+        prompt = question.call_args.args[2]
+        self.assertIn("Overview HTML", prompt)
+        self.assertNotIn("Twig cache", prompt)
+        self.assertFalse((self.out_dir / "html" / "a.txt").exists())
+        self.assertFalse(
+            (self.out_dir / "cache" / "rulebox" / "export" / "1.json").exists()
+        )
+        self.assertTrue(
+            (self.out_dir / "cache" / "twig" / "export" / "1.json").exists()
+        )
+        self.assertTrue(
+            (self.out_dir / "reports" / "keep.xlsx").exists()
+        )
+        status = dialog._status_label.text()
+        self.assertIn("Cleared 3 file(s) (8 B)", status)
+        self.assertEqual(cleared, [status])
+        self.assertIn("Total: 1 file(s)", dialog._summary_label.text())
+        self.assertEqual(dialog._file_labels["html"].text(), "0")
+        self.assertEqual(dialog._file_labels["twig"].text(), "1")
+        self.assertFalse(dialog._status_label.isHidden())
+        warn.assert_not_called()
+
+    def test_dialog_cancel_confirmation_keeps_files(self) -> None:
+        from ui import cache_dialog
+
+        self._write("html/a.txt", "data")
+        dialog = self._dialog()
+        with mock.patch.object(
+            cache_dialog, "_question", return_value=QMessageBox.No
+        ):
+            dialog._on_clear_clicked()
+        self.assertTrue((self.out_dir / "html" / "a.txt").exists())
+        self.assertTrue(dialog._status_label.isHidden())
+        self.assertEqual(dialog._file_labels["html"].text(), "1")
+
+    def test_dialog_busy_disables_clear_and_blocks_action(self) -> None:
+        from ui import cache_dialog
+
+        self._write("html/a.txt", "data")
+        busy = {"value": True}
+        dialog = self._dialog(is_busy=lambda: busy["value"])
+        self.assertFalse(dialog._clear_button.isEnabled())
+        self.assertIn(
+            "task is running", dialog._clear_button.toolTip().lower()
+        )
+        with mock.patch.object(cache_dialog, "_warning") as warn:
+            dialog._on_clear_clicked()
+        warn.assert_called_once()
+        self.assertEqual(warn.call_args.args[1], "Cannot clear caches")
+        self.assertTrue((self.out_dir / "html" / "a.txt").exists())
+
+        busy["value"] = False
+        dialog.refresh_stats()
+        self.assertTrue(dialog._clear_button.isEnabled())
+        for check in dialog._checks.values():
+            check.setChecked(False)
+        self.assertFalse(dialog._clear_button.isEnabled())
+        self.assertIn(
+            "select at least one", dialog._clear_button.toolTip().lower()
+        )
+
+    def test_dialog_open_folder_warns_when_missing(self) -> None:
+        from ui import cache_dialog
+        from ui.cache_dialog import CacheManagerDialog
+
+        dialog = CacheManagerDialog(None, self.tmp / "missing")
+        self.addCleanup(dialog.deleteLater)
+        with mock.patch.object(cache_dialog, "_warning") as warn:
+            dialog._on_open_folder_clicked()
+        self.assertEqual(warn.call_args.args[1], "Output folder not found")
+
+    def test_dialog_sizes_buttons_to_fit_labels(self) -> None:
+        dialog = self._dialog()
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        dialog.show()
+        QTest.qWait(50)
+        self.app.processEvents()
+        self.assertGreaterEqual(
+            dialog.width(), dialog.minimumSizeHint().width()
+        )
+        self.assertGreaterEqual(dialog.minimumWidth(), 620)
+        for button in (
+            dialog._refresh_button,
+            dialog._open_button,
+            dialog._clear_button,
+            dialog._close_button,
+        ):
+            self.assertGreaterEqual(button.width(), button.sizeHint().width())
+        self.assertGreaterEqual(
+            dialog._clear_button.width(),
+            dialog._clear_button.sizeHint().width() + 16,
+        )
+        dialog.close()
+
+    def test_dialog_clear_reports_partial_errors(self) -> None:
+        from core.cache import ClearResult
+        from ui import cache_dialog
+
+        self._write("html/a.txt", "data")
+        dialog = self._dialog()
+        failing = ClearResult(
+            key="html",
+            label="Overview HTML",
+            path=self.out_dir / "html",
+            files=0,
+            bytes=0,
+            errors=["a.txt: locked"],
+        )
+        with mock.patch.object(
+            cache_dialog, "_question", return_value=QMessageBox.Yes
+        ), mock.patch.object(
+            cache_dialog, "_warning"
+        ) as warn, mock.patch.object(
+            cache_dialog, "clear_caches", return_value=[failing]
+        ):
+            dialog._on_clear_clicked()
+        self.assertEqual(
+            warn.call_args.args[1], "Some cache files could not be removed"
+        )
+        self.assertIn("a.txt: locked", warn.call_args.args[2])
+        self.assertIn(
+            "1 item(s) could not be removed", dialog._status_label.text()
+        )
+        self.assertIn("Nothing to clear", dialog._status_label.text())
 
 
 if __name__ == "__main__":

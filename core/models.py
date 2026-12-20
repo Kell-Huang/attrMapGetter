@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .settings import resolve_path, section
+from .settings import on_reload, resolve_path, section
 
 if TYPE_CHECKING:
     from .connections import ConnectionMap
@@ -23,6 +23,43 @@ DATAFLOW_BASE_URL = str(_hosts["dataflow_base_url"]).rstrip("/")
 
 # Default cookie storage file written by the login flow.
 DEFAULT_AUTH_FILE = resolve_path(_paths["auth_file"])
+
+
+def api_base_url() -> str:
+    """Current Platform API base URL (re-read from settings on each call)."""
+    return str(section("hosts")["api_base_url"]).rstrip("/")
+
+
+def dataflow_base_url() -> str:
+    """Current Dataflow base URL (re-read from settings on each call)."""
+    return str(section("hosts")["dataflow_base_url"]).rstrip("/")
+
+
+def default_auth_file() -> Path:
+    """Current pu_auth.json path (re-read from settings on each call)."""
+    return resolve_path(section("paths")["auth_file"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive the compatibility constants after ``settings.reload_settings``."""
+    global _hosts, _paths, _pipeline, _report
+    global DEFAULT_API_BASE_URL, DATAFLOW_BASE_URL, DEFAULT_AUTH_FILE
+    _hosts = section("hosts")
+    _paths = section("paths")
+    _pipeline = section("http").get("pipeline", {})
+    _report = section("report")
+    DEFAULT_API_BASE_URL = str(
+        _hosts.get("api_base_url", DEFAULT_API_BASE_URL)
+    ).rstrip("/")
+    DATAFLOW_BASE_URL = str(
+        _hosts.get("dataflow_base_url", DATAFLOW_BASE_URL)
+    ).rstrip("/")
+    DEFAULT_AUTH_FILE = resolve_path(
+        _paths.get("auth_file", str(DEFAULT_AUTH_FILE))
+    )
+
+
+on_reload(_refresh_from_settings)
 
 # ChannelResult.error value used for channels skipped because the run was
 # cancelled (fetcher / parser / writer share the same string).
@@ -161,13 +198,27 @@ class ChannelResult:
 class PipelineOptions:
     """Runtime options for core.pipeline.run()."""
 
-    out_dir: Path = field(default_factory=lambda: resolve_path(_paths["out_dir"]))
+    out_dir: Path = field(
+        default_factory=lambda: resolve_path(section("paths")["out_dir"])
+    )
     refresh: bool = False
-    max_retries: int = int(_pipeline["max_retries"])
-    retry_wait: float = float(_pipeline["retry_wait"])
+    max_retries: int = field(
+        default_factory=lambda: int(
+            section("http").get("pipeline", {}).get("max_retries", 1)
+        )
+    )
+    retry_wait: float = field(
+        default_factory=lambda: float(
+            section("http").get("pipeline", {}).get("retry_wait", 2.0)
+        )
+    )
     # Parallel parse worker processes. 0 = automatic (CPU count capped at
     # MAX_AUTO_PARSE_WORKERS), 1 = serial (also used for fewer than 3 pages).
-    parse_workers: int = int(_pipeline.get("parse_workers", 0) or 0)
+    parse_workers: int = field(
+        default_factory=lambda: int(
+            section("http").get("pipeline", {}).get("parse_workers", 0) or 0
+        )
+    )
     # Resolve Text Template Twig references (adds focus-page requests).
     twig_enabled: bool = True
     # Rulebox detail retrieval. Empty tuple = disabled. Values are subsets
@@ -180,7 +231,13 @@ class PipelineOptions:
     rulebox_attr_match: str = "exact"
     # When True (default), per-channel reports go into
     # reports/{project}/{site}/; when False, reports/{project}/.
-    group_by_site: bool = bool(_report.get("group_by_site", True))
+    group_by_site: bool = field(
+        default_factory=lambda: bool(section("report").get("group_by_site", True))
+    )
+    # Selection filter carried from the GUI/CLI channel pickers: when True,
+    # inactive channels are hidden in the picker and excluded from the run.
+    # core.pipeline.run() itself does not read this field.
+    active_only: bool = False
 
     @property
     def html_dir(self) -> Path:

@@ -2,16 +2,32 @@ from __future__ import annotations
 
 import requests
 
+from . import http_retry
 from .credentials import redact_token
-from .http_retry import DEFAULT_BACKOFF, DEFAULT_RETRIES, request_with_retry
+from .http_retry import request_with_retry
 from .models import Channel, Project, Site
-from .settings import section
+from .settings import on_reload, section
 
 _endpoints = section("endpoints")
 API_PROJECTS = str(_endpoints["api_projects"])
 API_SITES = str(_endpoints["api_sites"])
 API_CHANNELS = str(_endpoints["api_channels"])
 API_TIMEOUT = tuple(section("http")["api_timeout"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive endpoint paths and timeouts after a config reload."""
+    global _endpoints, API_PROJECTS, API_SITES, API_CHANNELS, API_TIMEOUT
+    _endpoints = section("endpoints")
+    API_PROJECTS = str(_endpoints.get("api_projects", API_PROJECTS))
+    API_SITES = str(_endpoints.get("api_sites", API_SITES))
+    API_CHANNELS = str(_endpoints.get("api_channels", API_CHANNELS))
+    timeout = section("http").get("api_timeout")
+    if timeout is not None:
+        API_TIMEOUT = tuple(timeout)
+
+
+on_reload(_refresh_from_settings)
 
 
 class PuApiError(Exception):
@@ -42,10 +58,10 @@ class PuApiClient:
         self,
         token: str,
         base_url: str,
-        timeout: tuple[int, int] = API_TIMEOUT,
+        timeout: tuple[int, int] | None = None,
         *,
-        retries: int = DEFAULT_RETRIES,
-        backoff: float = DEFAULT_BACKOFF,
+        retries: int | None = None,
+        backoff: float | None = None,
     ) -> None:
         if not isinstance(token, str) or not token.strip():
             raise ValueError("token must be a non-empty string")
@@ -53,9 +69,13 @@ class PuApiClient:
             raise ValueError("base_url must be a non-empty string")
         self._token = token.strip()
         self._base_url = base_url.strip().rstrip("/")
-        self._timeout = timeout
-        self._retries = retries
-        self._backoff = backoff
+        self._timeout = API_TIMEOUT if timeout is None else timeout
+        self._retries = (
+            http_retry.DEFAULT_RETRIES if retries is None else retries
+        )
+        self._backoff = (
+            http_retry.DEFAULT_BACKOFF if backoff is None else backoff
+        )
         self._session = requests.Session()
 
     # -- internal ---------------------------------------------------------

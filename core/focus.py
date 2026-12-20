@@ -45,7 +45,7 @@ from urllib.parse import quote
 import requests
 
 from .http_retry import jitter_seconds
-from .settings import section
+from .settings import on_reload, section
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -89,6 +89,77 @@ MAX_RETRY_DELAY = float(_retry["max_retry_delay"])
 RETRY_STATUSES = frozenset(int(code) for code in _retry["statuses"])
 
 DEFAULT_USER_AGENT = str(_http["user_agent"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive focus tunables (and the request gate) after a reload."""
+    global _hosts, _endpoints, _http, _retry
+    global FOCUS_HOST, AUTH_HOST, REFERER, FOCUS_INTERMEDIATE, FOCUS_EXPORT
+    global WORKERS, MIN_REQUEST_INTERVAL, MAX_REQUEST_INTERVAL
+    global BATCH_PAUSE_EVERY, BATCH_PAUSE_MIN, BATCH_PAUSE_MAX
+    global MAX_REQUESTS_PER_MINUTE, REQUEST_TIMEOUT, MAX_RETRIES
+    global RETRY_BACKOFF, MAX_RETRY_DELAY, RETRY_STATUSES, DEFAULT_USER_AGENT
+    global GATE
+    _hosts = section("hosts")
+    _endpoints = section("endpoints")
+    _http = section("http")
+    _retry = _http.get("retry", {})
+    old_host = FOCUS_HOST
+    FOCUS_HOST = str(_hosts.get("dataflow_base_url", FOCUS_HOST)).rstrip("/")
+    AUTH_HOST = str(_hosts.get("auth_host", AUTH_HOST))
+    REFERER = str(_hosts.get("referer", REFERER))
+    inter_template = _endpoints.get("focus_intermediate")
+    if inter_template is None:
+        inter_template = (
+            FOCUS_INTERMEDIATE[len(old_host):]
+            if FOCUS_INTERMEDIATE.startswith(old_host)
+            else ""
+        )
+    export_template = _endpoints.get("focus_export")
+    if export_template is None:
+        export_template = (
+            FOCUS_EXPORT[len(old_host):]
+            if FOCUS_EXPORT.startswith(old_host)
+            else ""
+        )
+    FOCUS_INTERMEDIATE = FOCUS_HOST + str(inter_template)
+    FOCUS_EXPORT = FOCUS_HOST + str(export_template)
+    WORKERS = int(_http.get("focus_workers", WORKERS))
+    MIN_REQUEST_INTERVAL = float(
+        _http.get("focus_min_interval", MIN_REQUEST_INTERVAL)
+    )
+    MAX_REQUEST_INTERVAL = max(
+        MIN_REQUEST_INTERVAL,
+        float(_http.get("focus_max_interval", MAX_REQUEST_INTERVAL)),
+    )
+    BATCH_PAUSE_EVERY = int(
+        _http.get("focus_batch_pause_every", BATCH_PAUSE_EVERY)
+    )
+    BATCH_PAUSE_MIN = float(
+        _http.get("focus_batch_pause_min", BATCH_PAUSE_MIN)
+    )
+    BATCH_PAUSE_MAX = max(
+        BATCH_PAUSE_MIN,
+        float(_http.get("focus_batch_pause_max", BATCH_PAUSE_MAX)),
+    )
+    MAX_REQUESTS_PER_MINUTE = max(
+        0.0,
+        float(
+            _http.get(
+                "focus_max_requests_per_minute", MAX_REQUESTS_PER_MINUTE
+            )
+            or 0
+        ),
+    )
+    REQUEST_TIMEOUT = float(_http.get("request_timeout", REQUEST_TIMEOUT))
+    MAX_RETRIES = int(_http.get("focus_max_retries", MAX_RETRIES))
+    RETRY_BACKOFF = float(_retry.get("backoff", RETRY_BACKOFF))
+    MAX_RETRY_DELAY = float(_retry.get("max_retry_delay", MAX_RETRY_DELAY))
+    if "statuses" in _retry:
+        RETRY_STATUSES = frozenset(int(code) for code in _retry["statuses"])
+    DEFAULT_USER_AGENT = str(_http.get("user_agent", DEFAULT_USER_AGENT))
+    GATE = _build_gate()
+
 
 _EXPORT_HREF_RE = re.compile(
     r'href="/index/slimedit/site/(?P<site>\d+)/channel/(?P<chan>\d+)'
@@ -345,14 +416,19 @@ class RequestGate:
             self._cond.notify_all()
 
 
-GATE = RequestGate(
-    MIN_REQUEST_INTERVAL,
-    MAX_REQUEST_INTERVAL,
-    batch_every=BATCH_PAUSE_EVERY,
-    batch_pause_min=BATCH_PAUSE_MIN,
-    batch_pause_max=BATCH_PAUSE_MAX,
-    max_per_minute=MAX_REQUESTS_PER_MINUTE,
-)
+def _build_gate() -> RequestGate:
+    return RequestGate(
+        MIN_REQUEST_INTERVAL,
+        MAX_REQUEST_INTERVAL,
+        batch_every=BATCH_PAUSE_EVERY,
+        batch_pause_min=BATCH_PAUSE_MIN,
+        batch_pause_max=BATCH_PAUSE_MAX,
+        max_per_minute=MAX_REQUESTS_PER_MINUTE,
+    )
+
+
+GATE = _build_gate()
+on_reload(_refresh_from_settings)
 
 
 class SessionPool:
@@ -469,11 +545,15 @@ def _fetch_one(
     channel_id: str,
     *,
     gate: RequestGate | None = None,
-    timeout: float = REQUEST_TIMEOUT,
-    retries: int = MAX_RETRIES,
+    timeout: float | None = None,
+    retries: int | None = None,
     cancel_event: threading.Event | None = None,
 ) -> FocusPage:
     """Fetch one focus page with pacing and retries. Never raises for HTTP errors."""
+    if timeout is None:
+        timeout = REQUEST_TIMEOUT
+    if retries is None:
+        retries = MAX_RETRIES
     url = focus_url(site_id, channel_id, target.stage, target.url_id)
     gate = gate or GATE
     retries = max(0, int(retries))
@@ -531,9 +611,9 @@ def iter_requests(
     requests: list[FocusRequest],
     auth_file: Path,
     *,
-    workers: int = WORKERS,
-    timeout: float = REQUEST_TIMEOUT,
-    retries: int = MAX_RETRIES,
+    workers: int | None = None,
+    timeout: float | None = None,
+    retries: int | None = None,
     gate: RequestGate | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int], None] | None = None,
@@ -552,6 +632,12 @@ def iter_requests(
     if not requests:
         return
 
+    if workers is None:
+        workers = WORKERS
+    if timeout is None:
+        timeout = REQUEST_TIMEOUT
+    if retries is None:
+        retries = MAX_RETRIES
     factory = SessionFactory(auth_file)
     gate = gate or GATE
     total = len(requests)
@@ -646,9 +732,9 @@ def fetch_requests(
     requests: list[FocusRequest],
     auth_file: Path,
     *,
-    workers: int = WORKERS,
-    timeout: float = REQUEST_TIMEOUT,
-    retries: int = MAX_RETRIES,
+    workers: int | None = None,
+    timeout: float | None = None,
+    retries: int | None = None,
     gate: RequestGate | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int], None] | None = None,
@@ -687,9 +773,9 @@ def fetch_pages(
     channel_id: str,
     auth_file: Path,
     *,
-    workers: int = WORKERS,
-    timeout: float = REQUEST_TIMEOUT,
-    retries: int = MAX_RETRIES,
+    workers: int | None = None,
+    timeout: float | None = None,
+    retries: int | None = None,
     gate: RequestGate | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int], None] | None = None,

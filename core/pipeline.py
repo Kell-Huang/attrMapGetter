@@ -10,10 +10,10 @@ from typing import Callable
 from . import fetcher, parser, reporter, rulebox, twig
 from .models import (
     CANCELLED_ERROR,
-    DEFAULT_AUTH_FILE,
     ChannelResult,
     PipelineOptions,
     Selection,
+    default_auth_file,
 )
 
 STAGE_FETCHING = "fetching"
@@ -390,7 +390,7 @@ def _run_twig(
     twig.apply_many(
         runnable,
         opts,
-        DEFAULT_AUTH_FILE,
+        default_auth_file(),
         cancel_event=cancel_event,
     )
 
@@ -411,7 +411,7 @@ def _run_rulebox(
     are logged inside rulebox and the channel report is still written
     without the extra sheet.
     """
-    auth_file = DEFAULT_AUTH_FILE
+    auth_file = default_auth_file()
     runnable: list[ChannelResult] = []
     for sel in selections:
         if _is_cancelled(cancel_event):

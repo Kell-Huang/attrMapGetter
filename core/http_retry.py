@@ -12,7 +12,7 @@ import time
 
 import requests
 
-from .settings import section
+from .settings import on_reload, section
 
 _retry = section("http")["retry"]
 
@@ -22,6 +22,23 @@ RETRY_JITTER = float(_retry.get("jitter", 0.2))   # +/- fraction on waits
 MAX_RETRY_DELAY = float(_retry["max_retry_delay"])
 
 RETRY_STATUSES = frozenset(int(code) for code in _retry["statuses"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive retry defaults after ``settings.reload_settings``."""
+    global _retry, DEFAULT_RETRIES, DEFAULT_BACKOFF
+    global RETRY_JITTER, MAX_RETRY_DELAY, RETRY_STATUSES
+    _retry = section("http").get("retry", {})
+    DEFAULT_RETRIES = int(_retry.get("retries", DEFAULT_RETRIES))
+    DEFAULT_BACKOFF = float(_retry.get("backoff", DEFAULT_BACKOFF))
+    RETRY_JITTER = float(_retry.get("jitter", RETRY_JITTER))
+    MAX_RETRY_DELAY = float(_retry.get("max_retry_delay", MAX_RETRY_DELAY))
+    statuses = _retry.get("statuses")
+    if statuses is not None:
+        RETRY_STATUSES = frozenset(int(code) for code in statuses)
+
+
+on_reload(_refresh_from_settings)
 
 
 class RequestCancelled(requests.RequestException):
@@ -69,11 +86,11 @@ def request_with_retry(
     method: str,
     url: str,
     *,
-    retries: int = DEFAULT_RETRIES,
-    backoff: float = DEFAULT_BACKOFF,
+    retries: int | None = None,
+    backoff: float | None = None,
     timeout: float | tuple[float, float] = 90,
     cancel_event: threading.Event | None = None,
-    retry_statuses: frozenset[int] = RETRY_STATUSES,
+    retry_statuses: frozenset[int] | None = None,
     **kwargs,
 ) -> requests.Response:
     """
@@ -84,7 +101,16 @@ def request_with_retry(
     Raises the last requests.RequestException if all attempts fail;
     returns the last response even if it is still a retryable status
     after retries are exhausted (callers handle HTTP status errors).
+
+    ``retries``, ``backoff`` and ``retry_statuses`` default to the current
+    ``http.retry`` settings (re-read after a config reload).
     """
+    if retries is None:
+        retries = DEFAULT_RETRIES
+    if backoff is None:
+        backoff = DEFAULT_BACKOFF
+    if retry_statuses is None:
+        retry_statuses = RETRY_STATUSES
     retries = max(0, int(retries))
     method = method.upper()
     last_error: requests.RequestException | None = None

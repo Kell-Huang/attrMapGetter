@@ -7,10 +7,11 @@ can depend on it without pulling in each other.
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QIcon
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from core.settings import resolve_path, section
@@ -19,6 +20,12 @@ from core.version import APP_NAME, APP_VERSION  # noqa: F401 - re-exported
 APP_TITLE = APP_NAME
 APP_SUBTITLE = "Batch fetch and parse Productsup dataflow attributes"
 APP_USER_MODEL_ID = "Kell.AttrMapGetter"
+
+
+def _open_local_folder(path: Path) -> bool:
+    """Open a folder in the OS file manager; return whether it was launched."""
+    target = path.resolve()
+    return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))))
 
 
 def _app_icon() -> QIcon:
@@ -78,6 +85,53 @@ def _information(
     parent: QWidget | None, title: str, text: str
 ) -> QMessageBox.StandardButton:
     return _show_message(parent, QMessageBox.Information, title, text)
+
+
+def _show_message_with_actions(
+    parent: QWidget | None,
+    icon: QMessageBox.Icon,
+    title: str,
+    text: str,
+    actions: Sequence[tuple[str, str]],
+) -> str | None:
+    """Show an Ok message box with extra action buttons.
+
+    ``actions`` is a sequence of ``(key, label)`` pairs; returns the key of
+    the clicked action button, or None for Ok / Esc / closing the dialog.
+    """
+    box = _build_message_box(
+        parent, icon, title, text, QMessageBox.Ok, QMessageBox.Ok
+    )
+    buttons: dict[object, str] = {}
+    for key, label in actions:
+        buttons[box.addButton(label, QMessageBox.ActionRole)] = key
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is None:
+        return None
+    return buttons.get(clicked)
+
+
+def _information_with_actions(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    actions: Sequence[tuple[str, str]],
+) -> str | None:
+    return _show_message_with_actions(
+        parent, QMessageBox.Information, title, text, actions
+    )
+
+
+def _warning_with_actions(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    actions: Sequence[tuple[str, str]],
+) -> str | None:
+    return _show_message_with_actions(
+        parent, QMessageBox.Warning, title, text, actions
+    )
 
 
 def _question(

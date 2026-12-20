@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from .models import DATAFLOW_BASE_URL, DEFAULT_API_BASE_URL
+from .models import api_base_url, dataflow_base_url
 from .settings import resolve_path, section
 
 
@@ -81,8 +81,8 @@ def load_credentials(
     # secrets-only. Legacy URL fields in older files are intentionally ignored.
     return {
         "token": token,
-        "base_url": DEFAULT_API_BASE_URL,
-        "dataflow_base_url": DATAFLOW_BASE_URL,
+        "base_url": api_base_url(),
+        "dataflow_base_url": dataflow_base_url(),
     }
 
 

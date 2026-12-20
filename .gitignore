@@ -1,6 +1,7 @@
 # Credentials
 config/credentials.json
 config/saved_login.json
+config/ui_state.ini
 pu_auth.json
 .env
 .env.*

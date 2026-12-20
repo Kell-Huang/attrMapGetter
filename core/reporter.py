@@ -37,7 +37,7 @@ from .connections import (
     STATUS_WARNING,
 )
 from .models import CANCELLED_ERROR, ChannelResult, Selection
-from .settings import section
+from .settings import on_reload, section
 
 _report = section("report")
 
@@ -140,6 +140,26 @@ ERRORS_FILENAME = str(_report["errors_filename"])
 
 RULEBOX_SHEET_NAME = str(_report["rulebox_sheet_name"])
 RULEBOX_SUMMARY_PREFIX = str(_report["rulebox_summary_prefix"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive report names/timestamps after ``settings.reload_settings``."""
+    global _report, TIMESTAMP_FORMAT, ERRORS_FILENAME
+    global RULEBOX_SHEET_NAME, RULEBOX_SUMMARY_PREFIX
+    _report = section("report")
+    TIMESTAMP_FORMAT = str(_report.get("timestamp_format", TIMESTAMP_FORMAT))
+    ERRORS_FILENAME = str(_report.get("errors_filename", ERRORS_FILENAME))
+    RULEBOX_SHEET_NAME = str(
+        _report.get("rulebox_sheet_name", RULEBOX_SHEET_NAME)
+    )
+    RULEBOX_SUMMARY_PREFIX = str(
+        _report.get("rulebox_summary_prefix", RULEBOX_SUMMARY_PREFIX)
+    )
+
+
+on_reload(_refresh_from_settings)
+
+
 RULEBOX_HEADERS = [
     "Row",
     "Stage",

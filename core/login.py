@@ -34,8 +34,9 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-from .http_retry import DEFAULT_BACKOFF, DEFAULT_RETRIES, request_with_retry
-from .settings import resolve_path, section
+from . import http_retry
+from .http_retry import request_with_retry
+from .settings import on_reload, resolve_path, section
 
 _hosts = section("hosts")
 _endpoints = section("endpoints")
@@ -52,6 +53,34 @@ DEBUG_FILE = resolve_path(_paths["login_debug_file"])
 UA = str(_http["user_agent"])
 REQUEST_TIMEOUT = float(_http["request_timeout"])
 MAX_STEPS = int(section("login")["max_steps"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive login flow tunables after ``settings.reload_settings``."""
+    global _hosts, _endpoints, _http, _paths, _validation
+    global AUTH_HOST, COOKIE_DOMAIN_SUFFIX, DEFAULT_URL, MARKERS
+    global AUTH_FILE, DEBUG_FILE, UA, REQUEST_TIMEOUT, MAX_STEPS
+    _hosts = section("hosts")
+    _endpoints = section("endpoints")
+    _http = section("http")
+    _paths = section("paths")
+    _validation = section("validation")
+    AUTH_HOST = str(_hosts.get("auth_host", AUTH_HOST))
+    COOKIE_DOMAIN_SUFFIX = str(
+        _hosts.get("cookie_domain_suffix", COOKIE_DOMAIN_SUFFIX)
+    )
+    DEFAULT_URL = str(_endpoints.get("login_default_url", DEFAULT_URL))
+    markers = _validation.get("page_markers")
+    if markers is not None:
+        MARKERS = tuple(markers)
+    AUTH_FILE = resolve_path(_paths.get("auth_file", str(AUTH_FILE)))
+    DEBUG_FILE = resolve_path(_paths.get("login_debug_file", str(DEBUG_FILE)))
+    UA = str(_http.get("user_agent", UA))
+    REQUEST_TIMEOUT = float(_http.get("request_timeout", REQUEST_TIMEOUT))
+    MAX_STEPS = int(section("login").get("max_steps", MAX_STEPS))
+
+
+on_reload(_refresh_from_settings)
 
 
 @dataclass(frozen=True)
@@ -410,24 +439,28 @@ class LoginFlow:
 
     def __init__(
         self,
-        url: str = DEFAULT_URL,
-        out: Path | str = AUTH_FILE,
+        url: str | None = None,
+        out: Path | str | None = None,
         *,
         remember: bool = True,
         email: str | None = None,
-        debug_file: Path | str = DEBUG_FILE,
-        timeout: float = REQUEST_TIMEOUT,
-        retries: int = DEFAULT_RETRIES,
-        backoff: float = DEFAULT_BACKOFF,
+        debug_file: Path | str | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+        backoff: float | None = None,
     ) -> None:
-        self.url = url
-        self.out = Path(out)
+        self.url = DEFAULT_URL if url is None else url
+        self.out = Path(AUTH_FILE if out is None else out)
         self.remember = remember
         self.email = email or ""
-        self.debug_file = Path(debug_file)
-        self.timeout = timeout
-        self.retries = retries
-        self.backoff = backoff
+        self.debug_file = Path(DEBUG_FILE if debug_file is None else debug_file)
+        self.timeout = REQUEST_TIMEOUT if timeout is None else timeout
+        self.retries = (
+            http_retry.DEFAULT_RETRIES if retries is None else retries
+        )
+        self.backoff = (
+            http_retry.DEFAULT_BACKOFF if backoff is None else backoff
+        )
 
         self._session = requests.Session()
         self._session.headers.update(

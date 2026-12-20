@@ -118,6 +118,32 @@ class SettingsTests(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
 
+    def test_settings_diff_reports_nested_added_removed_and_changed_keys(self) -> None:
+        old = {"a": {"b": 1, "c": 2}, "x": 1, "y": 2}
+        new = {"a": {"b": 1, "c": 3, "d": 4}, "x": 1}
+        self.assertEqual(
+            settings.settings_diff(old, new),
+            ["a.c", "a.d", "y"],
+        )
+        self.assertEqual(settings.settings_diff(old, old), [])
+
+    def test_reload_failure_keeps_previous_cached_settings(self) -> None:
+        before = settings.get_settings()
+        bad = self.tmp / "broken.json"
+        bad.write_text("{oops", encoding="utf-8")
+        old_env = os.environ.get(settings.ENV_VAR)
+        os.environ[settings.ENV_VAR] = str(bad)
+        try:
+            with self.assertRaises(settings.SettingsError):
+                settings.reload_settings()
+            self.assertIs(settings.get_settings(), before)
+        finally:
+            if old_env is None:
+                os.environ.pop(settings.ENV_VAR, None)
+            else:
+                os.environ[settings.ENV_VAR] = old_env
+            settings.reload_settings()
+
     def test_project_settings_has_required_keys(self) -> None:
         data = settings.load_settings()
         self.assertIn("hosts", data)

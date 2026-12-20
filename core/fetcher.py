@@ -18,11 +18,11 @@ from .focus import FocusError, SessionFactory
 from .http_retry import RequestCancelled, request_with_retry
 from .models import (
     CANCELLED_ERROR,
-    DEFAULT_AUTH_FILE,
     PipelineOptions,
     Selection,
+    default_auth_file,
 )
-from .settings import section
+from .settings import on_reload, section
 
 _hosts = section("hosts")
 _http = section("http")
@@ -46,6 +46,37 @@ REQUEST_DELAY_MAX = max(
     float(_http.get("overview_request_delay_max", _delay_fallback)),
 )
 REQUEST_TIMEOUT = float(_http["request_timeout"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive fetch tunables after ``settings.reload_settings``."""
+    global _hosts, _http, _validation, MARKERS, AUTH_HOST
+    global MAX_CONCURRENT_WORKERS, _delay_fallback
+    global REQUEST_DELAY_MIN, REQUEST_DELAY_MAX, REQUEST_TIMEOUT
+    _hosts = section("hosts")
+    _http = section("http")
+    _validation = section("validation")
+    markers = _validation.get("page_markers")
+    if markers is not None:
+        MARKERS = tuple(markers)
+    AUTH_HOST = str(_hosts.get("auth_host", AUTH_HOST))
+    MAX_CONCURRENT_WORKERS = int(
+        _http.get("overview_workers", MAX_CONCURRENT_WORKERS)
+    )
+    _delay_fallback = float(
+        _http.get("overview_request_delay", _delay_fallback)
+    )
+    REQUEST_DELAY_MIN = float(
+        _http.get("overview_request_delay_min", _delay_fallback)
+    )
+    REQUEST_DELAY_MAX = max(
+        REQUEST_DELAY_MIN,
+        float(_http.get("overview_request_delay_max", _delay_fallback)),
+    )
+    REQUEST_TIMEOUT = float(_http.get("request_timeout", REQUEST_TIMEOUT))
+
+
+on_reload(_refresh_from_settings)
 
 
 def _overview_request_delay() -> float:
@@ -253,7 +284,7 @@ def fetch_many(
     selections: list[Selection],
     opts: PipelineOptions,
     *,
-    auth_file: Path = DEFAULT_AUTH_FILE,
+    auth_file: Path | None = None,
     on_progress: ProgressFn | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Path | str]:
@@ -263,6 +294,8 @@ def fetch_many(
     Returns {channel_id: html path} for successes and {channel_id: "ERROR: ..."}
     for failures. Raises FetchError only for setup problems.
     """
+    if auth_file is None:
+        auth_file = default_auth_file()
     if not isinstance(auth_file, Path):
         auth_file = Path(auth_file)
     if not auth_file.exists():

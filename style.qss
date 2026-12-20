@@ -269,6 +269,50 @@ QPushButton[flat="true"]:disabled {
     color: #A8A196;
 }
 
+/* Scope switch (Channels card): ACTIVE ONLY filter toggle.
+   Soft cream pill; border only appears on hover/focus; checked = ink. */
+QPushButton#scopeSwitch {
+    background-color: #F6F1E8;
+    color: #68635A;
+    border: 2px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-family: "Consolas";
+    font-size: 10px;
+    outline: none;
+}
+QPushButton#scopeSwitch:hover {
+    background-color: #F1ECE3;
+    border-color: #D6D0C6;
+    color: #161513;
+}
+QPushButton#scopeSwitch:pressed {
+    background-color: #E7E1D6;
+}
+QPushButton#scopeSwitch:focus {
+    border-color: #FF611E;
+}
+QPushButton#scopeSwitch:checked {
+    background-color: #161513;
+    border-color: #161513;
+    color: #EDE8DF;
+}
+QPushButton#scopeSwitch:checked:hover {
+    background-color: #2B2723;
+    border-color: #2B2723;
+}
+QPushButton#scopeSwitch:checked:pressed {
+    background-color: #0E0D0C;
+}
+QPushButton#scopeSwitch:checked:focus {
+    border-color: #FF611E;
+}
+QPushButton#scopeSwitch:disabled {
+    background-color: #F4F1EB;
+    border-color: #E2DDD4;
+    color: #A8A196;
+}
+
 /* ==============================================================================
    Inputs & Search
    ============================================================================== */
@@ -805,4 +849,35 @@ QDialog#loginDialog QPushButton#loginCancel:pressed {
 }
 QDialog#loginDialog QPushButton#loginCancel:focus {
     border: 2px solid #161513;
+}
+
+/* ==============================================================================
+   Cache manager dialog
+   ============================================================================== */
+QDialog#cacheDialog {
+    background: #F7F4EF;
+}
+QDialog#cacheDialog QLabel#cacheTitle {
+    color: #161513;
+    font-family: "Bahnschrift SemiBold";
+    font-size: 18px;
+}
+QDialog#cacheDialog QLabel#cachePath {
+    color: #6E685F;
+    font-family: "Consolas";
+    font-size: 11px;
+}
+QDialog#cacheDialog QLabel#cacheColumnHeader {
+    color: #B54512;
+    font-family: "Consolas";
+    font-size: 9px;
+}
+QDialog#cacheDialog QLabel#cacheSummary {
+    color: #3F3A33;
+    font-family: "Segoe UI Semibold";
+    font-size: 12px;
+}
+QDialog#cacheDialog QLabel#hintLabel {
+    font-family: "Segoe UI";
+    font-size: 12px;
 }

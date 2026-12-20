@@ -7,11 +7,22 @@ from attInvestigator import AttrInvestigator
 
 from . import connections as connection_analysis
 from .connections import ConnectionMap
-from .settings import section
+from .settings import on_reload, section
 
 # Markers required by AttrInvestigator.PageSplitter to succeed.
 # export-columns is optional and controls has_export.
 _REQUIRED_MARKERS = tuple(section("validation")["page_markers"])
+
+
+def _refresh_from_settings() -> None:
+    """Re-derive required page markers after ``settings.reload_settings``."""
+    global _REQUIRED_MARKERS
+    markers = section("validation").get("page_markers")
+    if markers is not None:
+        _REQUIRED_MARKERS = tuple(markers)
+
+
+on_reload(_refresh_from_settings)
 
 
 class ParseError(Exception):

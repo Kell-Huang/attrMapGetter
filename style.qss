@@ -1,48 +1,135 @@
 /* ==============================================================================
    Global & Layout
+   Theme: industrial instrument / identity pass — shared with the login dialog.
+   Warm paper (#FCFBF8 → #F2EFE9), ink (#161513), burnt orange actions
+   (#C2410C), brand orange accents (#FF611E).
+   Display: Bahnschrift SemiBold · Body: Segoe UI · Labels/log: Consolas.
    ============================================================================== */
 * {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    font-family: "Segoe UI";
     font-size: 13px;
-    color: #1D1D1F;
+    color: #161513;
 }
 
-QMainWindow, QWidget#centralWidget {
-    background: #F5F5F7; /* Mac-style light gray background */
+QMainWindow#mainWindow,
+QWidget#centralWidget {
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #FCFBF8, stop: 1 #F2EFE9);
+}
+
+QWidget#mainBody {
+    background: transparent;
 }
 
 QDialog {
-    background: #F5F5F7;
+    background: #F7F4EF;
 }
 
 QTextEdit, QPlainTextEdit, QLineEdit {
-    selection-background-color: #E8E8ED;
-    selection-color: #1D1D1F;
+    selection-background-color: #C2410C;
+    selection-color: #FFFFFF;
+}
+
+QSplitter#mainSplitter::handle {
+    background: transparent;
 }
 
 /* ==============================================================================
-   Header
+   Main header band (self-painted _MainHeaderBand: ink + grid + orange spine)
    ============================================================================== */
-#headerFrame {
-    background: transparent;
-    border: none;
+#mainHeader {
+    qproperty-backgroundColor: #161513;
+    qproperty-gridColor: rgba(255, 255, 255, 9);
+    qproperty-spineColor: #FF611E;
 }
-
-#titleLabel {
-    font-size: 16px;
-    font-weight: 600;
-    letter-spacing: -0.3px;
+QLabel#headerKicker {
+    color: #FF8B5A;
+    font-family: "Consolas";
+    font-size: 10px;
 }
-
-#subtitleLabel {
+QLabel#titleLabel {
+    color: #FAF7F1;
+    font-family: "Bahnschrift SemiBold";
+    font-size: 22px;
+}
+QLabel#subtitleLabel {
+    color: #9C9589;
+    font-family: "Segoe UI";
     font-size: 12px;
-    color: #86868B;
 }
-
-#versionLabel {
-    font-size: 12px;
-    color: #86868B;
-    margin-right: 8px;
+QLabel#versionLabel {
+    color: #B7B0A5;
+    font-family: "Consolas";
+    font-size: 11px;
+    padding: 4px 10px;
+    border: 1px solid #35302B;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 6);
+}
+#mainHeader QPushButton {
+    min-height: 20px;
+    padding: 8px 18px;
+}
+#mainHeader QPushButton[secondary="true"] {
+    background-color: transparent;
+    color: #EDE8DF;
+    border: 2px solid #4C463E;
+}
+#mainHeader QPushButton[secondary="true"]:hover {
+    background-color: #26231F;
+    border-color: #7A7368;
+}
+#mainHeader QPushButton[secondary="true"]:pressed {
+    background-color: #302C27;
+}
+#mainHeader QPushButton[secondary="true"]:focus {
+    border-color: #B8B0A4;
+}
+#mainHeader QPushButton[secondary="true"]:disabled {
+    color: #6F695F;
+    border-color: #35302B;
+}
+/* Login switches to a flat button once a session is active. */
+#mainHeader QPushButton[flat="true"] {
+    background-color: transparent;
+    color: #EDE8DF;
+    border: 2px solid transparent;
+    border-radius: 8px;
+    padding: 8px 18px;
+    font-family: "Segoe UI Semibold";
+    font-size: 13px;
+}
+#mainHeader QPushButton[flat="true"]:hover {
+    background-color: #26231F;
+    border-color: #4C463E;
+    color: #FAF7F1;
+}
+#mainHeader QPushButton[flat="true"]:pressed {
+    background-color: #302C27;
+}
+#mainHeader QPushButton[flat="true"]:focus {
+    border-color: #B8B0A4;
+}
+#mainHeader QPushButton[primary="true"] {
+    background-color: #C2410C;
+    color: #FFFFFF;
+    border: 2px solid #C2410C;
+}
+#mainHeader QPushButton[primary="true"]:hover {
+    background-color: #CC4A0F;
+    border-color: #CC4A0F;
+}
+#mainHeader QPushButton[primary="true"]:pressed {
+    background-color: #A8380A;
+    border-color: #A8380A;
+}
+#mainHeader QPushButton[primary="true"]:focus {
+    border-color: #FAF7F1;
+}
+#mainHeader QPushButton[primary="true"]:disabled {
+    background-color: #3A2A21;
+    border-color: #3A2A21;
+    color: #B58468;
 }
 
 /* ==============================================================================
@@ -50,103 +137,197 @@ QTextEdit, QPlainTextEdit, QLineEdit {
    ============================================================================== */
 QFrame[card="true"] {
     background: #FFFFFF;
+    border: 1px solid #E4DED3;
     border-radius: 12px;
-    /* Use a very thin border to simulate box-shadow */
-    border: 1px solid #E5E5EA; 
 }
-
+QFrame#cardHeader {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid #EFEAE1;
+}
+QFrame#cardIconTile {
+    background: #F6F1E8;
+    border: 1px solid #E8E1D5;
+    border-radius: 8px;
+}
+QLabel#cardEyebrow {
+    color: #B54512;
+    font-family: "Consolas";
+    font-size: 9px;
+}
 QFrame[card="true"] QLabel[panelTitle="true"] {
-    font-size: 14px;
-    font-weight: 600;
-    color: #1D1D1F;
+    color: #161513;
+    font-family: "Bahnschrift SemiBold";
+    font-size: 16px;
 }
 
 /* ==============================================================================
    Buttons
    ============================================================================== */
 QPushButton {
-    background-color: #1D1D1F;
-    color: #FFFFFF;
+    background-color: transparent;
+    color: #3F3A33;
+    border: 2px solid #CFC8BD;
     border-radius: 8px;
-    padding: 8px 16px;
-    font-weight: 500;
-    border: none;
-    outline: none; /* Remove system focus dotted line */
+    padding: 9px 18px;
+    font-family: "Segoe UI Semibold";
+    font-size: 13px;
+    outline: none;
 }
-QPushButton:hover { background-color: #333336; }
-QPushButton:pressed { background-color: #000000; }
-QPushButton:disabled { background-color: #E5E5EA; color: #AEAEB2; }
-
-/* Secondary buttons */
-QPushButton[secondary="true"] {
-    background-color: #E5E5EA;
-    color: #1D1D1F;
+QPushButton:hover {
+    background-color: #EAE5DD;
+    border-color: #B8B0A4;
 }
-QPushButton[secondary="true"]:hover { background-color: #D1D1D6; }
-
-/* Primary action buttons (Start), using the app icon's orange accent */
-QPushButton[primary="true"] {
-    background-color: #FF611E;
+QPushButton:pressed {
+    background-color: #DFD9CF;
+}
+QPushButton:focus {
+    border-color: #161513;
+}
+QPushButton:disabled {
+    background-color: #F4F1EB;
+    border-color: #E2DDD4;
+    color: #A8A196;
+}
+/* Default dialog buttons (e.g. QMessageBox Ok) take the action colour. */
+QPushButton:default {
+    background-color: #C2410C;
+    border-color: #C2410C;
     color: #FFFFFF;
 }
-QPushButton[primary="true"]:hover { background-color: #FF7A42; }
-QPushButton[primary="true"]:pressed { background-color: #E04E12; }
+QPushButton:default:hover {
+    background-color: #CC4A0F;
+    border-color: #CC4A0F;
+}
+QPushButton:default:pressed {
+    background-color: #A8380A;
+    border-color: #A8380A;
+}
+
+/* Secondary buttons (outline, same as the login dialog's Cancel). */
+QPushButton[secondary="true"] {
+    background-color: transparent;
+    color: #3F3A33;
+    border: 2px solid #CFC8BD;
+}
+QPushButton[secondary="true"]:hover {
+    background-color: #EAE5DD;
+    border-color: #B8B0A4;
+}
+QPushButton[secondary="true"]:pressed {
+    background-color: #DFD9CF;
+}
+
+/* Primary action buttons (Start), burnt orange like the login action. */
+QPushButton[primary="true"] {
+    background-color: #C2410C;
+    color: #FFFFFF;
+    border: 2px solid #C2410C;
+}
+QPushButton[primary="true"]:hover {
+    background-color: #CC4A0F;
+    border-color: #CC4A0F;
+}
+QPushButton[primary="true"]:pressed {
+    background-color: #A8380A;
+    border-color: #A8380A;
+}
+QPushButton[primary="true"]:focus {
+    border: 2px solid #161513;
+}
 QPushButton[primary="true"]:disabled {
-    background-color: #FFD9C7;
-    color: #E58A66;
+    background-color: #F3D9CC;
+    border-color: #F3D9CC;
+    color: #7F523C;
 }
 
 /* Flat buttons (e.g., Expand/Collapse) */
 QPushButton[flat="true"] {
     background-color: transparent;
-    color: #86868B;
-    padding: 4px 8px;
-    font-weight: 500;
+    color: #68635A;
+    border: 2px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-family: "Segoe UI Semibold";
+    font-size: 12px;
     outline: none;
 }
 QPushButton[flat="true"]:hover {
-    color: #1D1D1F;
-    background-color: #E5E5EA;
-    border-radius: 6px;
+    color: #161513;
+    background-color: #F1ECE3;
+    border-color: transparent;
+}
+QPushButton[flat="true"]:pressed {
+    background-color: #E7E1D6;
+}
+QPushButton[flat="true"]:focus {
+    border-color: #161513;
+}
+QPushButton[flat="true"]:disabled {
+    background-color: transparent;
+    border-color: transparent;
+    color: #A8A196;
 }
 
 /* ==============================================================================
    Inputs & Search
    ============================================================================== */
 QLineEdit, QComboBox {
-    background: #F5F5F7;
-    border: 1px solid transparent;
+    background: #FFFFFF;
+    border: 1px solid #D6D0C6;
     border-radius: 8px;
     padding: 8px 12px;
-    color: #1D1D1F;
-    selection-background-color: #1D1D1F;
+    color: #161513;
+    font-family: "Segoe UI";
+    font-size: 13px;
+    selection-background-color: #C2410C;
     selection-color: #FFFFFF;
 }
-QLineEdit:hover, QComboBox:hover { background: #EFEFF1; }
+QLineEdit {
+    placeholder-text-color: #8A847A;
+}
+QLineEdit:hover, QComboBox:hover {
+    border-color: #B9B2A6;
+}
 QLineEdit:focus, QComboBox:focus {
     background: #FFFFFF;
-    border: 1px solid #D2D2D7;
+    border: 1px solid #FF611E;
 }
-
-/* Ensure ComboBox dropdown list matches the modern style */
+QLineEdit:disabled, QComboBox:disabled {
+    background: #F1EEE8;
+    border-color: #E2DDD4;
+    color: #7F7A71;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 30px;
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+}
+QComboBox::down-arrow {
+    image: url(ui/icons/arrow_down.svg);
+    width: 10px;
+    height: 10px;
+}
 QComboBox QAbstractItemView {
     background: #FFFFFF;
-    border: 1px solid #E5E5EA;
+    border: 1px solid #D6D0C6;
     border-radius: 8px;
+    padding: 4px;
     outline: none;
-    selection-background-color: #1D1D1F;
+    selection-background-color: #161513;
     selection-color: #FFFFFF;
 }
 
 /* Search input specific */
 #searchInput {
-    background: #F5F5F7;
+    background: #FFFFFF;
     border-radius: 8px;
     padding: 8px 12px;
 }
 #searchInput:focus {
     background: #FFFFFF;
-    border: 1px solid #D2D2D7;
+    border: 1px solid #FF611E;
 }
 
 /* ==============================================================================
@@ -163,34 +344,29 @@ QTreeView::branch {
     background: transparent;
     border: none;
     outline: none;
-    width: 16px; 
+    width: 16px;
 }
-
 QTreeView::branch:closed:has-children {
     image: url(ui/icons/arrow_right.svg);
     padding-left: 4px;
 }
-
 QTreeView::branch:open:has-children {
     image: url(ui/icons/arrow_down.svg);
     padding-left: 4px;
 }
-
 QTreeWidget::item {
     padding: 8px 6px;
     border-radius: 0px;
-    color: #1D1D1F;
+    color: #161513;
     margin-bottom: 0px;
 }
-
 QTreeWidget::item:hover {
-    background: #F5F5F7;
+    background: #F8F4ED;
 }
-
 QTreeWidget::item:selected {
-    background: #E8E8ED;
-    color: #1D1D1F;
-    font-weight: 500;
+    background: #F3E5D9;
+    color: #161513;
+    font-weight: 600;
 }
 
 /* ==============================================================================
@@ -198,47 +374,81 @@ QTreeWidget::item:selected {
    ============================================================================== */
 QCheckBox {
     spacing: 8px;
-    color: #1D1D1F;
+    color: #4C473F;
+    font-family: "Segoe UI";
+    font-size: 12px;
+    padding: 2px 0px;
+}
+QCheckBox:disabled {
+    color: #8A847A;
 }
 
 /* Shared styles for standalone checkboxes and tree item checkboxes */
-QCheckBox::indicator, 
+QCheckBox::indicator,
 QTreeView::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1.5px solid #D2D2D7;
+    border: 1.5px solid #C2BCB1;
     background: #FFFFFF;
 }
 
 /* Pull the tree checkbox closer to the expand/collapse arrow */
 QTreeView::indicator {
-    margin-left: -4px; 
+    margin-left: -4px;
 }
 
-QCheckBox::indicator:hover, 
+QCheckBox::indicator:hover,
 QTreeView::indicator:hover {
-    border: 1.5px solid #1D1D1F;
+    border: 1.5px solid #161513;
 }
 
-QCheckBox::indicator:checked, 
+QCheckBox::indicator:checked,
 QTreeView::indicator:checked {
-    background: #FFFFFF;
-    border: 1.5px solid #1D1D1F;
-    image: url(ui/icons/check.svg); 
+    background: #161513;
+    border: 1.5px solid #161513;
+    image: url(ui/icons/check_light.svg);
+}
+
+QCheckBox::indicator:disabled,
+QTreeView::indicator:disabled {
+    border-color: #DED8CE;
+    background: #F4F1EB;
+}
+
+QCheckBox::indicator:checked:disabled,
+QTreeView::indicator:checked:disabled {
+    background: #A8A196;
+    border-color: #A8A196;
 }
 
 /* ==============================================================================
-   Log Text Edit
+   Labels & Log
    ============================================================================== */
+QLabel#hintLabel {
+    color: #6E685F;
+    font-family: "Consolas";
+    font-size: 10px;
+}
+QLabel#sectionLabel {
+    color: #5A554D;
+    font-family: "Consolas";
+    font-size: 10px;
+}
+QLabel#sectionLabel:disabled {
+    color: #A8A196;
+}
+
 #logTextEdit {
-    background: #1E1E1E;
-    color: #D4D4D4;
+    background: #161513;
+    color: #EDE8DF;
+    border: 1px solid #2B2723;
     border-radius: 8px;
-    padding: 16px;
-    font-family: "SF Mono", Consolas, "Courier New", monospace;
+    padding: 14px 16px;
+    font-family: "Consolas";
     font-size: 12px;
-    border: none;
+    selection-background-color: #C2410C;
+    selection-color: #FFFFFF;
     outline: none;
 }
 
@@ -247,80 +457,88 @@ QTreeView::indicator:checked {
    ============================================================================== */
 #statusBarFrame {
     background: #FFFFFF;
-    border-top: 1px solid #E5E5EA;
+    border: 1px solid #E4DED3;
+    border-radius: 10px;
 }
-
 #statusLabel, #progressLabel {
-    font-size: 12px;
-    color: #86868B;
+    font-family: "Consolas";
+    font-size: 11px;
+    color: #68635A;
 }
 
 QProgressBar#progressBar {
-    background: #E5E5EA;
+    background: #EFEAE2;
     border: none;
     border-radius: 4px;
-    height: 8px;
     text-align: center;
     color: transparent;
 }
 QProgressBar#progressBar::chunk {
-    background: #1D1D1F;
+    background: #FF611E;
     border-radius: 4px;
 }
 
 /* Status Value (Compact Tag style) */
 #statusValue {
-    font-size: 11px;
-    padding: 2px 10px;
-    border-radius: 4px;
-    background: #E5E5EA;
-    color: #1D1D1F;
+    font-family: "Consolas";
+    font-size: 10px;
     font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 4px;
+    background: #EFEBE3;
+    color: #3F3A33;
 }
 #statusValue[status="ready"] {
-    background: #E5E5EA;
-    color: #1D1D1F;
+    background: #EFEBE3;
+    color: #3F3A33;
 }
 #statusValue[status="running"] {
-    background: #FFF3E0;
-    color: #E65100;
+    background: #FBE9DF;
+    color: #B14616;
 }
 #statusValue[status="done"] {
-    background: #E8F5E9;
-    color: #2E7D32;
+    background: #E9F2E4;
+    color: #2F5D2B;
 }
 #statusValue[status="error"] {
-    background: #FFEBEE;
-    color: #C62828;
+    background: #FBEAE6;
+    color: #99281C;
 }
 
 /* ==============================================================================
-   ToolTip
+   Message boxes, ToolTip & Scrollbars
    ============================================================================== */
+QMessageBox {
+    background: #F7F4EF;
+}
+QMessageBox QLabel {
+    color: #161513;
+    font-family: "Segoe UI";
+    font-size: 13px;
+}
+
 QToolTip {
-    background: #1D1D1F;
-    color: #FFFFFF;
-    border: none;
-    border-radius: 4px;
-    padding: 4px 8px;
+    background: #161513;
+    color: #FAF7F1;
+    border: 1px solid #3A3530;
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-family: "Consolas";
     font-size: 11px;
 }
 
-/* ==============================================================================
-   Scrollbars
-   ============================================================================== */
 QScrollBar:vertical {
     background: transparent;
     width: 8px;
     margin: 0px;
 }
 QScrollBar::handle:vertical {
-    background: #D2D2D7;
+    background: #CFC8BD;
     border-radius: 4px;
     min-height: 24px;
 }
 QScrollBar::handle:vertical:hover {
-    background: #AEAEB2;
+    background: #B0A99D;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
@@ -331,13 +549,260 @@ QScrollBar:horizontal {
     margin: 0px;
 }
 QScrollBar::handle:horizontal {
-    background: #D2D2D7;
+    background: #CFC8BD;
     border-radius: 4px;
     min-width: 24px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #B0A99D;
 }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
     width: 0px;
 }
 QScrollBar::corner {
     background: transparent;
+}
+
+/* ==============================================================================
+   Login Dialog
+   Palette: warm paper (#FCFBF8 → #F2EFE9), ink (#161513), burnt orange action
+   (#C2410C, 5.2:1 with white text), brand orange (#FF611E) for accents only.
+   Display face: Bahnschrift SemiBold (DIN) · Body: Segoe UI · Labels: Consolas.
+   ============================================================================== */
+QDialog#loginDialog {
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #FCFBF8, stop: 1 #F2EFE9);
+}
+QDialog#loginDialog QWidget#loginContent,
+QDialog#loginDialog QWidget#loginPanel,
+QDialog#loginDialog QWidget#loginField,
+QDialog#loginDialog QStackedWidget#loginStack {
+    background: transparent;
+    border: none;
+}
+/* Self-painted brand rail: colours and ghost-numeral font live here. */
+QDialog#loginDialog #loginBrandPanel {
+    qproperty-backgroundColor: #161513;
+    qproperty-gridColor: rgba(255, 255, 255, 9);
+    qproperty-spineColor: #FF611E;
+    qproperty-ghostColor: rgba(255, 255, 255, 16);
+    qproperty-crosshairColor: rgba(255, 255, 255, 45);
+    qproperty-numeralFamily: "Bahnschrift SemiBold";
+    qproperty-numeralPixelSize: 112;
+}
+/* Self-painted step bars (active / completed / upcoming). */
+QDialog#loginDialog #loginStepTicks {
+    qproperty-activeColor: #FF611E;
+    qproperty-doneColor: rgba(255, 97, 30, 130);
+    qproperty-idleColor: rgba(255, 255, 255, 36);
+}
+QDialog#loginDialog QLabel#loginBrandName {
+    color: #FAF7F1;
+    font-family: "Bahnschrift SemiBold";
+    font-size: 15px;
+}
+QDialog#loginDialog QLabel#loginBrandKicker {
+    color: #FF8B5A;
+    font-family: "Consolas";
+    font-size: 9px;
+}
+QDialog#loginDialog QLabel#loginBrandMeta {
+    color: #8B857A;
+    font-family: "Consolas";
+    font-size: 9px;
+}
+QDialog#loginDialog QLabel#loginStepCounter {
+    color: #FF8B5A;
+    font-family: "Consolas";
+    font-size: 10px;
+}
+QDialog#loginDialog QLabel#loginStepTitle {
+    color: #FAF7F1;
+    font-family: "Bahnschrift SemiBold";
+    font-size: 23px;
+}
+QDialog#loginDialog QLabel#loginStepCaption {
+    color: #9C9589;
+    font-family: "Segoe UI";
+    font-size: 11px;
+}
+QDialog#loginDialog QLabel#loginEyebrow {
+    color: #B54512;
+    font-family: "Consolas";
+    font-size: 10px;
+}
+QDialog#loginDialog QLabel#loginHeading {
+    color: #161513;
+    font-family: "Bahnschrift SemiBold";
+    font-size: 26px;
+}
+QDialog#loginDialog QLabel#loginHint {
+    color: #68635A;
+    font-family: "Segoe UI";
+    font-size: 12px;
+}
+QDialog#loginDialog QLabel[fieldLabel="true"] {
+    color: #5A554D;
+    font-family: "Segoe UI Semibold";
+    font-size: 10px;
+}
+QDialog#loginDialog QLabel#loginFieldNote {
+    color: #6E685F;
+    font-family: "Consolas";
+    font-size: 10px;
+}
+
+/* Inputs */
+QDialog#loginDialog QLineEdit,
+QDialog#loginDialog QComboBox {
+    background: #FFFFFF;
+    border: 1px solid #D6D0C6;
+    border-radius: 8px;
+    padding: 10px 12px;
+    min-height: 22px;
+    color: #161513;
+    font-family: "Segoe UI";
+    font-size: 14px;
+    selection-background-color: #C2410C;
+    selection-color: #FFFFFF;
+}
+QDialog#loginDialog QLineEdit {
+    placeholder-text-color: #8A847A;
+}
+QDialog#loginDialog QLineEdit:hover,
+QDialog#loginDialog QComboBox:hover {
+    border-color: #B9B2A6;
+}
+QDialog#loginDialog QLineEdit:focus,
+QDialog#loginDialog QComboBox:focus {
+    border: 1px solid #FF611E;
+    background: #FFFFFF;
+}
+QDialog#loginDialog QLineEdit:disabled,
+QDialog#loginDialog QComboBox:disabled {
+    background: #F1EEE8;
+    border-color: #E2DDD4;
+    color: #7F7A71;
+}
+QDialog#loginDialog QLineEdit[invalid="true"] {
+    border: 1px solid #C23B2A;
+    background: #FFFCFA;
+}
+QDialog#loginDialog QLineEdit#loginOtpEdit {
+    font-family: "Consolas";
+    font-size: 20px;
+}
+QDialog#loginDialog QComboBox::drop-down {
+    border: none;
+    width: 30px;
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+}
+QDialog#loginDialog QComboBox::down-arrow {
+    image: url(ui/icons/arrow_down.svg);
+    width: 10px;
+    height: 10px;
+}
+QDialog#loginDialog QComboBox QAbstractItemView {
+    background: #FFFFFF;
+    border: 1px solid #D6D0C6;
+    border-radius: 8px;
+    padding: 4px;
+    outline: none;
+    selection-background-color: #161513;
+    selection-color: #FFFFFF;
+}
+
+/* Checkboxes */
+QDialog#loginDialog QCheckBox {
+    color: #4C473F;
+    font-family: "Segoe UI";
+    font-size: 12px;
+    spacing: 8px;
+    padding: 2px 0px;
+}
+QDialog#loginDialog QCheckBox:disabled {
+    color: #8A847A;
+}
+QDialog#loginDialog QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid #C2BCB1;
+    background: #FFFFFF;
+}
+QDialog#loginDialog QCheckBox::indicator:hover {
+    border-color: #161513;
+}
+QDialog#loginDialog QCheckBox::indicator:checked {
+    background: #161513;
+    border: 1.5px solid #161513;
+    image: url(ui/icons/check_light.svg);
+}
+QDialog#loginDialog QCheckBox::indicator:checked:disabled {
+    background: #8B857A;
+    border-color: #8B857A;
+}
+
+/* Feedback */
+QDialog#loginDialog QLabel#loginError {
+    background: #FBEAE6;
+    color: #99281C;
+    border-left: 3px solid #D0452F;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    padding: 9px 12px;
+    font-family: "Segoe UI";
+    font-size: 12px;
+}
+QDialog#loginDialog QLabel#loginStatus {
+    color: #B14616;
+    font-family: "Consolas";
+    font-size: 11px;
+    padding: 2px 0px;
+}
+
+/* Actions */
+QDialog#loginDialog QPushButton {
+    min-height: 22px;
+    padding: 10px 18px;
+    border-radius: 8px;
+    font-family: "Segoe UI Semibold";
+    font-size: 13px;
+}
+QDialog#loginDialog QPushButton#loginPrimary {
+    background: #C2410C;
+    color: #FFFFFF;
+    border: 2px solid #C2410C;
+}
+QDialog#loginDialog QPushButton#loginPrimary:hover {
+    background: #CC4A0F;
+    border-color: #CC4A0F;
+}
+QDialog#loginDialog QPushButton#loginPrimary:pressed {
+    background: #A8380A;
+    border-color: #A8380A;
+}
+QDialog#loginDialog QPushButton#loginPrimary:focus {
+    border: 2px solid #161513;
+}
+QDialog#loginDialog QPushButton#loginPrimary:disabled {
+    background: #F3D9CC;
+    border-color: #F3D9CC;
+    color: #7F523C;
+}
+QDialog#loginDialog QPushButton#loginCancel {
+    background: transparent;
+    color: #3F3A33;
+    border: 2px solid #CFC8BD;
+}
+QDialog#loginDialog QPushButton#loginCancel:hover {
+    background: #EAE5DD;
+    border-color: #B8B0A4;
+}
+QDialog#loginDialog QPushButton#loginCancel:pressed {
+    background: #DFD9CF;
+}
+QDialog#loginDialog QPushButton#loginCancel:focus {
+    border: 2px solid #161513;
 }

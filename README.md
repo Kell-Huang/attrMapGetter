@@ -33,7 +33,8 @@ Playwright dependency).
 │   - Options card (refresh / "Fetch rulebox details" master toggle    │
 │     + optional intermediate stage + rulebox attrs + Exact/Broad mode │
 │     + out dir + site-subfolder switch)                               │
-│   - Log card, progress bar, status                                   │
+│   - Log card, progress bar, status (incl. Writing n/N, cancelled)    │
+│   - Cancel at every stage (unloaded-node fetch, pipeline, writing)   │
 │   - App icon on main window, login dialog and message boxes          │
 │                                                                      │
 │ ui/login.py                       LoginWorker(QThread) / LoginDialog │
@@ -52,7 +53,7 @@ Playwright dependency).
 │ ui/worker.py                      PipelineWorker(QThread) wrapper    │
 │   - runs core.pipeline.run off the GUI thread                        │
 │   - emits: stage_changed / progress / rulebox_progress /             │
-│            result_ready / succeeded / failed                         │
+│            result_ready / warning / succeeded / failed               │
 └───────────────────────────────┬──────────────────────────────────────┘
 │ callbacks:
 │ on_stage(str)
@@ -65,10 +66,10 @@ Playwright dependency).
 │                                                                      │
 │ core/pipeline.py                  orchestrator                       │
 │   ├─ calls fetcher.fetch_many()    (overview HTML)                   │
-│   ├─ calls parser.parse_html()     (per channel)                     │
-│   ├─ calls twig.apply_one()        (per channel, Text Template refs) │
+│   ├─ calls parser.parse_page()     (per channel, process pool for 3+)│
+│   ├─ calls twig.apply_many()       (all channels in one focus batch) │
 │   ├─ calls rulebox.apply_many()    (batched by site, optional)       │
-│   └─ calls reporter.write_reports()                                  │
+│   └─ calls reporter.write_reports() (progress + cancellation)        │
 │                                                                      │
 │ core/fetcher.py                   requests + cookie session          │
 │   - fetches the dataflow overview page with pu_auth.json cookies     │
@@ -104,7 +105,7 @@ Playwright dependency).
 │   - returns (rows, has_export)                                       │
 │                                                                      │
 │ core/twig.py                      Text Template references           │
-│   - fetches intermediate / export focus pages                        │
+│   - fetches intermediate / export focus pages in one batch           │
 │   - appends rows for Twig-referenced attributes                      │
 │   - shares intermediate cache per site; export cache per channel     │
 │                                                                      │
@@ -220,7 +221,13 @@ attrMapGetter/
     └── reports/
         ├── {project}/{site}/{name}__{timestamp}.xlsx Per-channel (default layout;
         │                                             {project}/{name}__... when
-        │                                             group_by_site is off)
+        │                                             group_by_site is off; adds
+        │                                             a Rulebox Lists sheet for
+        │                                             export long lists)
+        ├── {project}/{site}/Rulebox Lists__{timestamp}.xlsx
+        │                                             Shared intermediate lists,
+        │                                             one per site (flat layout:
+        │                                             {site}__Rulebox Lists__...)
         ├── Ruleboxes_summary__{timestamp}.xlsx Cross-channel ruleboxes (if any)
         └── _errors.xlsx                       Only when some channels failed
 ```
@@ -236,11 +243,12 @@ markers: `source-columns` and `intermediate-columns`; an export section
 is detected when present) and `report` (file / sheet names,
 `rulebox_summary_prefix` for the cross-channel workbook,
 `write_workers` for parallel per-channel report writing,
-`group_by_site` for the site subfolder layout, and timestamp
-format). Relative paths in `paths` are resolved against the project
-root, not the process working directory, so the app can be launched
-from any directory. The application name and version live in
-`core/version.py` (currently `v0.2.0`) and feed both `main.py --version`
+`group_by_site` for the site subfolder layout, `rulebox_lists` for
+long-list compaction thresholds and the `Rulebox Lists` sheet, and
+timestamp format). Relative paths in `paths` are resolved against the
+project root, not the process working directory, so the app can be
+launched from any directory. The application name and version live in
+`core/version.py` (currently `v0.3.0`) and feed both `main.py --version`
 and the GUI header pill. Set `ATTRMAPGETTER_CONFIG` to load an alternative
 settings file. Channels without an export section (4-column dataflows)
 are supported end-to-end.
@@ -251,7 +259,18 @@ Report writing is tuned under `report`:
   number of successful channels; `1` writes serially). Building a
   workbook is CPU-bound, so processes are used instead of threads.
   Results keep the input order; if the process pool cannot start in the
-  current launcher, writing falls back to serial automatically.
+  current launcher, writing falls back to serial automatically. Feeds are
+  submitted one worker slot at a time: cancelling a run while reports are
+  written lets in-flight feeds finish, skips feeds not started (marked
+  `ERROR: cancelled`, not counted as failures and omitted from
+  `_errors.xlsx`) and reports `Writing {done}/{total}` progress to the GUI
+  log/status.
+- `http.pipeline.parse_workers` — worker processes for parsing cached
+  HTML pages (default `0` = automatic: CPU count capped at 6 and at the
+  number of pages; `1` parses in-process). Fewer than 3 pages are parsed
+  serially; if the pool cannot start, parsing falls back to serial
+  automatically. Parser failures stay per-channel and keep the same
+  `ERROR: parse failed: ...` messages as the serial path.
 - `group_by_site` — default `true`: per-channel reports go into
   `reports/{project}/{site}/`. Set it to `false` to put them directly
   under `reports/{project}/` (filename collisions are still resolved
@@ -259,6 +278,31 @@ Report writing is tuned under `report`:
   reports into site subfolders**, and the CLI as `--no-site-folders`.
   `Ruleboxes_summary` and `_errors.xlsx` always stay at the reports
   root.
+- `rulebox_lists` — long-list compaction and storage settings:
+  `sheet_name` (default `Rulebox Lists`), `param_names`
+  (default `["search", "input", "search_values"]`), `min_values`
+  (default `100`), `min_chars` (default `5000`; `0` disables the length
+  check), `preview_values` (default `10`) and `preview_max_chars`
+  (default `500`). A list-valued parameter is compacted in workbook cells
+  when its value count exceeds `min_values` or its text length exceeds
+  `min_chars`. Settings are read at process start, so restart the app
+  after editing them. Intermediate-stage long lists are site-level and
+  written once per site into a shared `Rulebox Lists__{timestamp}.xlsx`
+  (inside the site folder when `group_by_site` is on; in the project
+  folder as `{site}__Rulebox Lists__{timestamp}.xlsx` when it is off).
+  Each feed workbook's `Rulebox Lists` sheet keeps only its own
+  export-stage lists. Compact blocks in cells show the `List Ref`
+  (`L-…`) and a `Full list:` line pointing at the stored rows:
+  intermediate lists show the shared site workbook's file name and
+  sheet (`Full list: Rulebox Lists__{timestamp}.xlsx, sheet "Rulebox
+  Lists"`), while export lists show only the sheet (`Full list: sheet
+  "Rulebox Lists"`) because they live in the feed workbook itself.
+  `Rulebox Lists` sheets are
+  written by streaming the row XML directly into a small openpyxl
+  template (same header, styles, frozen panes, autofilter and final
+  sheet dimension), falling back to the regular openpyxl cell writer if
+  streaming fails, so lists with hundreds of thousands of rows write in
+  seconds rather than about a minute.
 - The cross-channel `Ruleboxes_summary` workbook is streamed with
   openpyxl's write-only workbook, and all sheets reuse a small set of
   prebuilt style arrays instead of assigning font/alignment/border per
@@ -311,10 +355,19 @@ serves the web app shell, not the REST API).
   successful login to delete the saved password. The dialog's dark brand
   rail tracks the current step and its OTP field accepts codes with or
   without spaces.
-- GUI: `python main.py`
+- GUI: `python main.py`. **Cancel** is honoured at every stage: while
+  channels of unloaded tree nodes are being fetched (the pipeline does
+  not start), during the HTTP / rulebox / Twig stages, and while reports
+  are written (in-flight feeds finish, feeds not started are skipped and
+  shown as `cancelled`, the status bar shows `Writing n/N`). Cancelled
+  runs are reported apart from failures in the log, status bar and result
+  dialog; report-writer warnings such as Excel cell truncation appear in
+  the log panel as `[WARN]` lines.
 - CLI menu: `python main.py --ui cli`. The CLI reuses `pu_auth.json`
   written by the GUI login; if it is missing or expired, click **Login**
-  in the GUI first.
+  in the GUI first. Its final summary reports cancelled channels
+  separately (`Done: S succeeded, C cancelled, F failed.`), and it exits
+  with `0` only when nothing failed or was cancelled.
 - Rulebox details:
   - `python main.py --rulebox` — export-stage ruleboxes (adds a
     `Ruleboxes` sheet to each channel report)
@@ -353,6 +406,53 @@ serves the web app shell, not the REST API).
     single box stays unnumbered. The per-channel `Ruleboxes` sheet (which
     has separate Order/Status columns) and the cross-channel summary
     workbook are still written.
+  - Long list-valued rulebox parameters (`search`, `input`,
+    `search_values` by default; newline-separated values, more than
+    `min_values` values or over `min_chars` characters — defaults 100
+    values / 5000 chars from `report.rulebox_lists` in
+    `config/settings.json`) are not dumped into cells. The main sheet,
+    the per-channel `Ruleboxes` sheet and the summary show a compact
+    block instead: value count, character count, `List Ref: L-…`, a
+    `Full list:` location line, the first `preview_values` values
+    (default 10, preview text capped at `preview_max_chars` = 500
+    characters) and the remaining count (`… (+N more)`). For
+    intermediate lists the location line names the shared site workbook
+    and sheet (`Full list: Rulebox Lists__{timestamp}.xlsx, sheet
+    "Rulebox Lists"`); for export lists it names only the sheet
+    (`Full list: sheet "Rulebox Lists"`) in the feed's own workbook.
+    Full values are stored row-by-row in `Rulebox Lists` sheets with
+    columns: `List Ref` (`L-` + content hash), `Param`, `Stage`,
+    `Attribute`, `Order`, `Rulebox`, `Box ID`, `PID`, `Index` (1-based)
+    and `Value`; a list used by several ruleboxes gets one block of rows
+    per usage.
+    Intermediate-stage lists are shared per site: they are written once
+    to `Rulebox Lists__{timestamp}.xlsx` in the site folder (or
+    `{site}__Rulebox Lists__{timestamp}.xlsx` in the project folder when
+    `group_by_site` is off), deduplicated across the site's feeds. Each
+    feed workbook's `Rulebox Lists` sheet (appended after `Ruleboxes`,
+    the 4th sheet when an export section exists; skipped when the feed
+    has no export long list) keeps only its own export-stage lists.
+    Both list sheets write their rows as streamed sheet XML (same
+    values, styles, frozen header and autofilter as the rest of the
+    report) so very long lists stay fast; streaming failures fall back
+    to the regular cell writer. `Ruleboxes_summary` keeps compact
+    previews only and does not store the full lists. Short lists keep
+    the inline `Label: value` rendering, and cells are only clipped with
+    the `⚠ TRUNCATED` warning below when non-list text still exceeds the
+    Excel cell limit.
+  - Excel limits a cell to 32,767 characters. Cells that would exceed it
+    (normally `Detailed Rulebox`) are clipped with an English first-line
+    warning (`⚠ TRUNCATED: Excel cell limit is 32,767 chars; original …
+    omitted …`) and highlighted in the warning colours (`FFF2CC` fill,
+    `7F6000` text); the `… [truncated N chars]` marker stays at the end.
+    Main-sheet detail cells that combine several ruleboxes list every
+    title in the warning line (`Ruleboxes in this cell: 1.… | 2.…`), so a
+    huge first entry cannot hide later titles; the separate `Rulebox
+    Title` columns on the `Ruleboxes` and summary sheets are not clipped
+    in practice. Report writing logs one `[WARN]` line per affected
+    channel, one for the summary workbook when needed, and a total line
+    (printed by the CLI and forwarded to the GUI log panel). The omitted
+    text itself is not stored in the workbook.
   - Rulebox retrieval now batches all selected channels: export focus
     pages are fetched per channel, while intermediate focus pages are
     deduplicated per `(site, attribute)` across all feeds in the run
@@ -446,7 +546,7 @@ and manual dispatch). Linux runners install the Qt runtime libraries so
 the offscreen GUI tests run there too; Windows runners additionally
 exercise the DPAPI saved-password tests.
 
-It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation and per-site shared Twig caching, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring, GUI option controls, rulebox progress display, login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
+It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, per-site shared Twig caching and batched cross-channel Twig enrichment, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, parallel HTML parsing (pool results and serial fallback), 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, long-list compaction with `List Ref` / `Full list:` hints, shared per-site and per-feed export `Rulebox Lists` sheets (site-folder and flat layouts, deduplication, all-cancelled sites), the streamed row-XML list writer (openpyxl parity with special characters, flush boundary, truncation warning, fallback), Excel cell-limit truncation warnings and highlights, write progress/cancellation ordering and skipped feeds, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring and cancellation summary, GUI option controls, rulebox progress display, cancelling while unloaded channels are fetched, cancelled-run dialogs and statuses, login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
 
 ### 😖say good byeeeeee to tedious investigationnnnnnn
 

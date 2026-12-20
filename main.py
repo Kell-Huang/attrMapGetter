@@ -4,8 +4,7 @@ import argparse
 import sys
 from pathlib import Path
 
-APP_NAME = "attrMapGetter"
-APP_VERSION = "v0.1.0"
+from core.version import APP_NAME, APP_VERSION
 
 
 # ---------------------------------------------------------------------------

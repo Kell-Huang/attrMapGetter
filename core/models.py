@@ -24,6 +24,10 @@ DATAFLOW_BASE_URL = str(_hosts["dataflow_base_url"]).rstrip("/")
 # Default cookie storage file written by the login flow.
 DEFAULT_AUTH_FILE = resolve_path(_paths["auth_file"])
 
+# ChannelResult.error value used for channels skipped because the run was
+# cancelled (fetcher / parser / writer share the same string).
+CANCELLED_ERROR = "ERROR: cancelled"
+
 
 def make_dataflow_url(
     site_id: str,
@@ -147,6 +151,11 @@ class ChannelResult:
     def succeeded(self) -> bool:
         return self.error is None and self.rows is not None
 
+    @property
+    def cancelled(self) -> bool:
+        """True when this channel was skipped because the run was cancelled."""
+        return self.error == CANCELLED_ERROR
+
 
 @dataclass
 class PipelineOptions:
@@ -156,6 +165,9 @@ class PipelineOptions:
     refresh: bool = False
     max_retries: int = int(_pipeline["max_retries"])
     retry_wait: float = float(_pipeline["retry_wait"])
+    # Parallel parse worker processes. 0 = automatic (CPU count capped at
+    # MAX_AUTO_PARSE_WORKERS), 1 = serial (also used for fewer than 3 pages).
+    parse_workers: int = int(_pipeline.get("parse_workers", 0) or 0)
     # Resolve Text Template Twig references (adds focus-page requests).
     twig_enabled: bool = True
     # Rulebox detail retrieval. Empty tuple = disabled. Values are subsets

@@ -16,7 +16,12 @@ import requests
 
 from .focus import FocusError, SessionFactory
 from .http_retry import RequestCancelled, request_with_retry
-from .models import DEFAULT_AUTH_FILE, PipelineOptions, Selection
+from .models import (
+    CANCELLED_ERROR,
+    DEFAULT_AUTH_FILE,
+    PipelineOptions,
+    Selection,
+)
 from .settings import section
 
 _hosts = section("hosts")
@@ -344,7 +349,7 @@ def fetch_many(
         except queue.Empty:
             break
 
-        err_text = "ERROR: cancelled"
+        err_text = CANCELLED_ERROR
         if worker_error_msg:
             err_text = f"ERROR: worker failed ({worker_error_msg})"
 
@@ -377,7 +382,7 @@ def _process_one(
     """Fetch one channel (retries handled by the shared HTTP helper). Thread-safe."""
     if _is_cancelled(cancel_event):
         with results_lock:
-            results[sel.channel_id] = "ERROR: cancelled"
+            results[sel.channel_id] = CANCELLED_ERROR
         return "cancelled"
 
     out_file = html_path_for(opts, sel.channel_id)
@@ -394,7 +399,7 @@ def _process_one(
     except FetchError as exc:
         if _is_cancelled(cancel_event):
             with results_lock:
-                results[sel.channel_id] = "ERROR: cancelled"
+                results[sel.channel_id] = CANCELLED_ERROR
             return "cancelled"
         with results_lock:
             results[sel.channel_id] = f"ERROR: {exc}"

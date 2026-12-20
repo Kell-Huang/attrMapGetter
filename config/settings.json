@@ -40,7 +40,8 @@
     },
     "pipeline": {
       "max_retries": 1,
-      "retry_wait": 2.0
+      "retry_wait": 2.0,
+      "parse_workers": 0
     }
   },
   "paths": {
@@ -63,6 +64,14 @@
     "rulebox_summary_prefix": "Ruleboxes_summary",
     "write_workers": 0,
     "group_by_site": true,
-    "timestamp_format": "%Y%m%d_%H%M%S"
+    "timestamp_format": "%Y%m%d_%H%M%S",
+    "rulebox_lists": {
+      "sheet_name": "Rulebox Lists",
+      "param_names": ["search", "input", "search_values"],
+      "min_values": 100,
+      "min_chars": 5000,
+      "preview_values": 10,
+      "preview_max_chars": 500
+    }
   }
 }

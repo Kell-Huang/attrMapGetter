@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -58,9 +59,14 @@ from .widgets import (
 from .worker import PipelineWorker
 
 
+class _FetchCancelled(Exception):
+    """Raised inside the background channel fetch when the user cancels."""
+
+
 class _ApiWorker(QThread):
     loaded = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, fn, *args, parent=None):
         super().__init__(parent)
@@ -70,6 +76,9 @@ class _ApiWorker(QThread):
     def run(self) -> None:  # noqa: D401
         try:
             result = self._fn(*self._args)
+        except _FetchCancelled:
+            self.cancelled.emit()
+            return
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(redact_token(f"{type(exc).__name__}: {exc}"))
             return
@@ -106,6 +115,9 @@ class AttrMapGetterWindow(QMainWindow):
         self._api_workers: list[QThread] = []
         self._worker: PipelineWorker | None = None
         self._fetching_worker: bool = False
+        self._fetch_worker: _ApiWorker | None = None
+        self._fetch_cancel_event: threading.Event | None = None
+        self._cancel_requested: bool = False
         # Directory the running worker actually writes to. Captured at
         # Start time so callbacks read the same value even if the user
         # edits the Options card mid-run.
@@ -1019,6 +1031,7 @@ class AttrMapGetterWindow(QMainWindow):
         )
         self._active_reports_dir = opts.report_dir
         self._active_group_by_site = opts.group_by_site
+        self._cancel_requested = False
 
         self._start_button.setEnabled(False)
         self._cancel_button.setEnabled(True)
@@ -1027,16 +1040,23 @@ class AttrMapGetterWindow(QMainWindow):
         if unloaded_projects or unloaded_sites:
             self._log("INFO", "Fetching channels for unloaded nodes...")
             self._fetching_worker = True
+            fetch_cancel = threading.Event()
+            self._fetch_cancel_event = fetch_cancel
             fetch_worker = _ApiWorker(
                 self._fetch_unloaded_selections,
                 selections,
                 unloaded_projects,
                 unloaded_sites,
+                fetch_cancel,
             )
+            self._fetch_worker = fetch_worker
             fetch_worker.loaded.connect(
-                lambda final_selections: self._begin_pipeline(final_selections, opts)
+                lambda final_selections, opts=opts: (
+                    self._on_fetch_channels_loaded(final_selections, opts)
+                )
             )
             fetch_worker.failed.connect(self._on_fetch_channels_failed)
+            fetch_worker.cancelled.connect(self._on_fetch_channels_cancelled)
             fetch_worker.finished.connect(
                 lambda w=fetch_worker: self._release_worker(w)
             )
@@ -1046,18 +1066,29 @@ class AttrMapGetterWindow(QMainWindow):
             self._begin_pipeline(selections, opts)
 
     def _fetch_unloaded_selections(
-        self, current_sels, unloaded_projects, unloaded_sites
+        self,
+        current_sels,
+        unloaded_projects,
+        unloaded_sites,
+        cancel_event: threading.Event | None = None,
     ) -> list:
         """Helper called in a background thread to fetch missing channels."""
         if self._client is None:
             raise RuntimeError("API client is not initialized.")
 
+        def check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _FetchCancelled()
+
         existing_ids = {s.channel_id for s in current_sels}
 
         for project in unloaded_projects:
+            check_cancelled()
             sites = self._client.list_sites(project.id)
+            check_cancelled()
             for site in sites:
                 channels = self._client.list_channels(site, project)
+                check_cancelled()
                 for ch in channels:
                     self._channel_cache[ch.id] = ch
                     if ch.id not in existing_ids:
@@ -1065,19 +1096,48 @@ class AttrMapGetterWindow(QMainWindow):
                         existing_ids.add(ch.id)
 
         for site, project in unloaded_sites:
+            check_cancelled()
             channels = self._client.list_channels(site, project)
+            check_cancelled()
             for ch in channels:
                 self._channel_cache[ch.id] = ch
                 if ch.id not in existing_ids:
                     current_sels.append(ch.to_selection(self._dataflow_base_url))
                     existing_ids.add(ch.id)
 
+        check_cancelled()
         return current_sels
+
+    def _on_fetch_channels_loaded(self, selections, opts: PipelineOptions) -> None:
+        """Start the pipeline once unloaded channel selection completes."""
+        self._fetch_worker = None
+        cancel = self._fetch_cancel_event
+        self._fetch_cancel_event = None
+        if cancel is not None and cancel.is_set():
+            # Cancel was clicked after the API calls finished but before
+            # this queued signal was handled.
+            self._on_fetch_channels_cancelled()
+            return
+        self._begin_pipeline(selections, opts)
+
+    def _on_fetch_channels_cancelled(self) -> None:
+        """Restore UI state after cancelling the unloaded-node fetch."""
+        self._fetching_worker = False
+        self._fetch_worker = None
+        self._fetch_cancel_event = None
+        self._cancel_requested = False
+        self._log("INFO", "Cancelled while fetching channels.")
+        self._set_status_value("Cancelled", "ready")
+        self._cancel_button.setEnabled(False)
+        self._refresh_start_enabled()
 
     def _on_fetch_channels_failed(self, error_msg: str) -> None:
         """Restore UI state if the background API fetch fails."""
 
         self._fetching_worker = False
+        self._fetch_worker = None
+        self._fetch_cancel_event = None
+        self._cancel_requested = False
 
         self._log("ERROR", f"Failed to fetch unloaded nodes: {error_msg}")
         self._set_status_value("Fetch failed", "error")
@@ -1124,6 +1184,7 @@ class AttrMapGetterWindow(QMainWindow):
         self._worker.progress.connect(self._on_progress)
         self._worker.rulebox_progress.connect(self._on_rulebox_progress)
         self._worker.result_ready.connect(self._on_result)
+        self._worker.warning.connect(self._on_pipeline_warning)
         self._worker.succeeded.connect(self._on_succeeded)
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._on_worker_finished)
@@ -1289,7 +1350,15 @@ class AttrMapGetterWindow(QMainWindow):
 
     def _on_cancel_clicked(self) -> None:
         if self._worker is not None:
+            self._cancel_requested = True
             self._worker.cancel()
+            self._cancel_button.setEnabled(False)
+            self._set_status_value("Cancelling ...", "running")
+            self._log("INFO", "Cancel requested.")
+            return
+        if self._fetching_worker and self._fetch_cancel_event is not None:
+            self._cancel_requested = True
+            self._fetch_cancel_event.set()
             self._cancel_button.setEnabled(False)
             self._set_status_value("Cancelling ...", "running")
             self._log("INFO", "Cancel requested.")
@@ -1317,6 +1386,8 @@ class AttrMapGetterWindow(QMainWindow):
         pct = int(done * 100 / total) if total > 0 else 0
         self._progress_bar.setValue(pct)
         self._progress_label.setText(f"{done}/{total}")
+        if status == "written" and not self._cancel_requested:
+            self._set_status_value(f"Writing {done}/{total}", "running")
         self._log(
             "INFO",
             f"[{status}] {selection.channel_name} " f"(id={selection.channel_id})",
@@ -1341,21 +1412,33 @@ class AttrMapGetterWindow(QMainWindow):
         if self._status_value.text() != status_text:
             self._set_status_value(status_text, "running")
         if message:
-            level = "INFO"
-            text = message
-            if message.startswith("[WARN] "):
-                level, text = "WARNING", message[len("[WARN] ") :]
-            elif message.startswith("[INFO] "):
-                text = message[len("[INFO] ") :]
-            self._log(level, text)
+            self._log_prefixed(message)
+
+    def _log_prefixed(self, message: str, default_level: str = "INFO") -> None:
+        level = default_level
+        text = message
+        if message.startswith("[WARN] "):
+            level, text = "WARNING", message[len("[WARN] ") :]
+        elif message.startswith("[INFO] "):
+            level, text = "INFO", message[len("[INFO] ") :]
+        self._log(level, text)
+
+    def _on_pipeline_warning(self, message: str) -> None:
+        self._log_prefixed(message, "WARNING")
 
     def _on_result(self, result) -> None:
         sel = result.selection
         if result.error:
-            self._log(
-                "ERROR",
-                f"{sel.channel_name} ({sel.channel_id}): " f"{result.error}",
-            )
+            if result.cancelled:
+                self._log(
+                    "INFO",
+                    f"{sel.channel_name} ({sel.channel_id}): cancelled",
+                )
+            else:
+                self._log(
+                    "ERROR",
+                    f"{sel.channel_name} ({sel.channel_id}): {result.error}",
+                )
         else:
             rows = len(result.rows or [])
             cols = 6 if result.has_export else 4
@@ -1373,11 +1456,19 @@ class AttrMapGetterWindow(QMainWindow):
 
     def _on_succeeded(self, results, report_paths) -> None:
         succeeded = sum(1 for r in results if r.succeeded)
-        failed = len(results) - succeeded
-        self._log(
-            "INFO",
-            f"Pipeline done: {succeeded} succeeded / {failed} failed.",
-        )
+        cancelled = sum(1 for r in results if r.cancelled)
+        failed = len(results) - succeeded - cancelled
+        if cancelled:
+            self._log(
+                "INFO",
+                f"Pipeline done: {succeeded} succeeded / {cancelled} cancelled "
+                f"/ {failed} failed.",
+            )
+        else:
+            self._log(
+                "INFO",
+                f"Pipeline done: {succeeded} succeeded / {failed} failed.",
+            )
 
         reports_dir = (
             self._active_reports_dir
@@ -1407,13 +1498,24 @@ class AttrMapGetterWindow(QMainWindow):
                 "WARNING",
                 f"{failed} channel(s) failed. See {error_file}",
             )
+        elif cancelled > 0:
+            self._log("INFO", f"{cancelled} channel(s) cancelled.")
 
-        self._set_status_value(f"Done ({succeeded}/{len(results)})", "done")
+        if cancelled > 0 and succeeded == 0 and failed == 0:
+            self._set_status_value("Cancelled", "ready")
+        elif cancelled:
+            self._set_status_value(
+                f"Done ({succeeded}/{len(results)}, {cancelled} cancelled)",
+                "done",
+            )
+        else:
+            self._set_status_value(f"Done ({succeeded}/{len(results)})", "done")
 
         auth_failures = [
             r
             for r in results
             if r.error
+            and not r.cancelled
             and ("403" in r.error or "401" in r.error or "unauthor" in r.error.lower())
         ]
         if auth_failures:
@@ -1456,14 +1558,27 @@ class AttrMapGetterWindow(QMainWindow):
                     f"\n\n{failed} channel(s) failed. "
                     f"See {ERRORS_FILENAME} in the root directory."
                 )
-            _information(self, "Reports ready", msg)
-        elif failed > 0:
-            _warning(
+            if cancelled > 0:
+                msg += f"\n\n{cancelled} channel(s) cancelled."
+                title = "Cancelled" if failed == 0 else "Run cancelled"
+            else:
+                title = "Reports ready"
+            _information(self, title, msg)
+        elif cancelled > 0 and failed == 0:
+            _information(
                 self,
-                "All channels failed",
-                f"All {failed} channel(s) failed.\n"
-                f"See {ERRORS_FILENAME} in:\n{reports_dir}",
+                "Cancelled",
+                f"Run cancelled: {cancelled} channel(s) were cancelled "
+                f"and no reports were written.",
             )
+        elif failed > 0:
+            msg = (
+                f"All {failed} channel(s) failed.\n"
+                f"See {ERRORS_FILENAME} in:\n{reports_dir}"
+            )
+            if cancelled > 0:
+                msg += f"\n\n{cancelled} channel(s) cancelled."
+            _warning(self, "All channels failed", msg)
 
     def _on_failed(self, message: str) -> None:
         self._log("ERROR", message)
@@ -1473,6 +1588,7 @@ class AttrMapGetterWindow(QMainWindow):
     def _on_worker_finished(self) -> None:
         self._cancel_button.setEnabled(False)
         self._worker = None
+        self._cancel_requested = False
         self._active_reports_dir = None
         self._active_group_by_site = None
         self._refresh_start_enabled()

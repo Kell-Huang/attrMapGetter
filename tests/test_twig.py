@@ -564,5 +564,211 @@ class TwigApplyTests(unittest.TestCase):
         self.assertEqual(result.twig_rows, set())
 
 
+class TwigBatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="amg_twig_batch_"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True)
+        )
+        self.auth = self.tmp / "auth.json"
+
+    def _opts(self, **kwargs) -> PipelineOptions:
+        return PipelineOptions(out_dir=self.tmp, **kwargs)
+
+    def _result(self, rows, channel_id="600", site_id="100") -> ChannelResult:
+        return ChannelResult(
+            selection=make_selection(channel_id, site_id=site_id),
+            rows=[list(r) for r in rows],
+        )
+
+    def _page_html(self) -> str:
+        return (
+            '<html><body><textarea name="template">{{ Imp }}</textarea>'
+            "</body></html>"
+        )
+
+    def _fake_requests(self, calls: list):
+        def fake(request_list, auth_file, cancel_event=None):
+            calls.append(list(request_list))
+            return [
+                focus.FocusPage(req.target, html=self._page_html())
+                for req in request_list
+            ]
+
+        return fake
+
+    def test_apply_many_batches_missing_requests_across_channels(self) -> None:
+        rows = [
+            ["Imp", "Rule", "Inter1", "Main Source"],
+            ["Foo", "Text Template {{ Imp }}", "Inter2", "Other Source"],
+        ]
+        r1 = self._result(rows, channel_id="600", site_id="100")
+        r2 = self._result(rows, channel_id="601", site_id="200")
+        calls: list[list[focus.FocusRequest]] = []
+        opts = self._opts()
+        with mock.patch.object(
+            twig.focus, "fetch_requests", side_effect=self._fake_requests(calls)
+        ) as fetch_requests:
+            with mock.patch.object(
+                twig.focus,
+                "fetch_pages",
+                side_effect=AssertionError("batch should use fetch_requests"),
+            ):
+                twig.apply_many([r1, r2], opts, self.auth)
+
+        self.assertEqual(fetch_requests.call_count, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            [
+                (req.site_id, req.channel_id, req.target.stage, req.target.attr)
+                for req in calls[0]
+            ],
+            [
+                ("100", "600", "intermediate", "Inter2"),
+                ("200", "601", "intermediate", "Inter2"),
+            ],
+        )
+        for result in (r1, r2):
+            self.assertEqual(result.twig_rows, {2})
+            self.assertEqual(result.rows[2][0], "Imp")
+        for site_id in ("100", "200"):
+            cache = twig.intermediate_cache_path(opts.twig_cache_dir, site_id)
+            self.assertEqual(
+                twig.load_cache(cache),
+                {("intermediate", "Inter2"): ["{{ Imp }}"]},
+            )
+
+    def test_apply_many_dedupes_same_site_intermediate_target(self) -> None:
+        rows = [
+            ["Imp", "Rule", "Inter1", "Main Source"],
+            ["Foo", "Text Template {{ Imp }}", "Inter2", "Other Source"],
+        ]
+        r1 = self._result(rows, channel_id="600", site_id="100")
+        r2 = self._result(rows, channel_id="601", site_id="100")
+        calls: list[list[focus.FocusRequest]] = []
+        opts = self._opts()
+        with mock.patch.object(
+            twig.focus, "fetch_requests", side_effect=self._fake_requests(calls)
+        ):
+            twig.apply_many([r1, r2], opts, self.auth)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 1)
+        self.assertEqual(calls[0][0].channel_id, "600")
+        for result in (r1, r2):
+            self.assertEqual(result.twig_rows, {2})
+            self.assertEqual(result.rows[2][0], "Imp")
+        cache = twig.intermediate_cache_path(opts.twig_cache_dir, "100")
+        self.assertEqual(
+            twig.load_cache(cache),
+            {("intermediate", "Inter2"): ["{{ Imp }}"]},
+        )
+
+    def test_apply_many_refresh_clears_site_cache_once_per_site(self) -> None:
+        rows = [
+            ["Imp", "Rule", "Inter1", "Main Source"],
+            ["Foo", "Text Template {{ Imp }}", "Inter2", "Other Source"],
+        ]
+        opts = self._opts(refresh=True)
+        inter_path = twig.intermediate_cache_path(opts.twig_cache_dir, "100")
+        twig.save_cache(inter_path, {("intermediate", "Inter2"): ["{{ Stale }}"]})
+        r1 = self._result(rows, channel_id="600", site_id="100")
+        r2 = self._result(rows, channel_id="601", site_id="100")
+        calls: list[list[focus.FocusRequest]] = []
+        with mock.patch.object(
+            twig.focus, "fetch_requests", side_effect=self._fake_requests(calls)
+        ):
+            twig.apply_many([r1, r2], opts, self.auth)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 1)
+        for result in (r1, r2):
+            self.assertEqual(result.twig_rows, {2})
+            self.assertEqual(result.rows[2][0], "Imp")
+        self.assertEqual(
+            twig.load_cache(inter_path),
+            {("intermediate", "Inter2"): ["{{ Imp }}"]},
+        )
+
+    def test_apply_many_export_cache_stays_per_channel(self) -> None:
+        rows = [
+            ["Imp", "Rule", "Inter", "Text Template {{ Inter }}", "Exp", "Src1"]
+        ]
+        html_by_channel = {}
+        for channel_id, field in (("600", "c%3A1"), ("601", "c%3A2")):
+            path = self.tmp / f"overview_{channel_id}.html"
+            path.write_text(
+                f'<a href="/index/slimedit/site/100/channel/{channel_id}'
+                f'/ef/{field}/focus/export" title="Exp">x</a>',
+                encoding="utf-8",
+            )
+            html_by_channel[channel_id] = path
+        r1 = self._result(rows, channel_id="600", site_id="100")
+        r2 = self._result(rows, channel_id="601", site_id="100")
+        r1.html_path = html_by_channel["600"]
+        r2.html_path = html_by_channel["601"]
+        calls: list[list[focus.FocusRequest]] = []
+        opts = self._opts()
+        with mock.patch.object(
+            twig.focus, "fetch_requests", side_effect=self._fake_requests(calls)
+        ):
+            twig.apply_many([r1, r2], opts, self.auth)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            [
+                (req.channel_id, req.target.stage, req.target.url_id)
+                for req in calls[0]
+            ],
+            [
+                ("600", "export", "c%3A1"),
+                ("601", "export", "c%3A2"),
+            ],
+        )
+        for channel_id in ("600", "601"):
+            cache = twig.export_cache_path(opts.twig_cache_dir, channel_id)
+            self.assertEqual(
+                twig.load_cache(cache),
+                {("export", "Exp"): ["{{ Imp }}"]},
+            )
+        self.assertFalse(
+            twig.intermediate_cache_path(
+                opts.twig_cache_dir, "100"
+            ).exists()
+        )
+
+    def test_apply_many_fetch_failure_never_raises(self) -> None:
+        rows = [["Imp", "Text Template {{ Imp }}", "Inter", "Main Source"]]
+        result = self._result(rows)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with mock.patch.object(
+                twig.focus,
+                "fetch_requests",
+                side_effect=focus.FocusError("missing auth"),
+            ):
+                twig.apply_many([result], self._opts(), self.auth)
+        self.assertEqual(result.rows, rows)
+        self.assertEqual(result.twig_rows, set())
+        self.assertIn("twig batch fetch failed", out.getvalue())
+
+    def test_apply_many_respects_pre_set_cancel_event(self) -> None:
+        import threading
+
+        rows = [["Imp", "Text Template {{ Imp }}", "Inter", "Main Source"]]
+        result = self._result(rows)
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with mock.patch.object(
+            twig.focus,
+            "fetch_requests",
+            side_effect=AssertionError("should not fetch"),
+        ):
+            twig.apply_many(
+                [result], self._opts(), self.auth, cancel_event=cancel_event
+            )
+        self.assertEqual(result.rows, rows)
+        self.assertEqual(result.twig_rows, set())
+
+
 if __name__ == "__main__":
     unittest.main()

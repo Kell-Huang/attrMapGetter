@@ -674,3 +674,208 @@ def apply_one(
             f"[WARN] twig enrichment skipped for "
             f"{result.selection.channel_name}: {type(exc).__name__}: {exc}"
         )
+
+
+@dataclass
+class _TwigPlan:
+    """Per-channel Twig resolution state collected before the batch fetch."""
+
+    result: ChannelResult
+    targets: list[TwigTarget]
+    templates: dict[tuple[str, str], list[str]]
+    inter_path: Path
+    export_path: Path
+
+
+def apply_many(
+    results: list[ChannelResult],
+    opts: PipelineOptions,
+    auth_file: Path,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """
+    Enrich several ChannelResults in one batch.
+
+    Targets and cache hits are planned for every result first; all missing
+    focus pages are then fetched in a single heterogeneous
+    ``focus.fetch_requests`` batch (sharing the request gate and session
+    pool) instead of one call per channel. Intermediate focus pages are
+    shared per site (requested once, cached per site), export pages stay
+    per channel. Never raises: failures leave affected channels untouched.
+    """
+    if not results or _is_cancelled(cancel_event):
+        return
+
+    plans: list[_TwigPlan] = []
+    for result in results:
+        if _is_cancelled(cancel_event):
+            return
+        if result.error is not None or not result.rows:
+            continue
+        try:
+            rows = result.rows
+            needs_export = any(
+                len(r) >= 5 and _TEXT_TEMPLATE_RE.search(_cell(r, 3))
+                for r in rows
+            )
+            html_text = _read_html(result.html_path) if needs_export else ""
+            targets = collect_targets(rows, html_text)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[WARN] twig enrichment skipped for "
+                f"{result.selection.channel_name}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            continue
+        if not targets:
+            continue
+        sel = result.selection
+        plans.append(
+            _TwigPlan(
+                result=result,
+                targets=targets,
+                templates={},
+                inter_path=intermediate_cache_path(
+                    opts.twig_cache_dir, sel.site_id
+                ),
+                export_path=export_cache_path(
+                    opts.twig_cache_dir, sel.channel_id
+                ),
+            )
+        )
+    if not plans:
+        return
+
+    inter_cache_by_site: dict[str, dict[tuple[str, str], list[str]]] = {}
+    refreshed_sites: set[str] = set()
+
+    for plan in plans:
+        sel = plan.result.selection
+        inter_targets = [
+            t for t in plan.targets if t.stage == STAGE_INTERMEDIATE
+        ]
+        inter_cache: dict[tuple[str, str], list[str]] = {}
+        if inter_targets:
+            cached = inter_cache_by_site.get(sel.site_id)
+            if cached is None:
+                if opts.refresh and sel.site_id not in refreshed_sites:
+                    refreshed_sites.add(sel.site_id)
+                    clear_cache(plan.inter_path)
+                    cached = {}
+                else:
+                    cached = load_cache(plan.inter_path)
+                inter_cache_by_site[sel.site_id] = cached
+            inter_cache = cached
+        export_cache = {} if opts.refresh else load_cache(plan.export_path)
+        wanted = {t.key for t in plan.targets}
+        plan.templates = {
+            k: v
+            for k, v in inter_cache.items()
+            if k[0] == STAGE_INTERMEDIATE and k in wanted
+        }
+        plan.templates.update(
+            {
+                k: v
+                for k, v in export_cache.items()
+                if k[0] == STAGE_EXPORT and k in wanted
+            }
+        )
+
+    requests: list[focus.FocusRequest] = []
+    seen_requests: set[tuple[str, str, tuple[str, str]]] = set()
+    if _is_cancelled(cancel_event):
+        return
+    for plan in plans:
+        sel = plan.result.selection
+        for target in plan.targets:
+            if target.key in plan.templates:
+                continue
+            if target.stage == STAGE_INTERMEDIATE:
+                scope = ("intermediate", sel.site_id, target.key)
+            else:
+                scope = ("export", sel.channel_id, target.key)
+            if scope in seen_requests:
+                continue
+            seen_requests.add(scope)
+            requests.append(
+                focus.FocusRequest(
+                    focus.FocusTarget(
+                        target.stage, target.attr, target.url_id
+                    ),
+                    sel.site_id,
+                    sel.channel_id,
+                )
+            )
+
+    usable_inter: dict[str, dict[tuple[str, str], list[str]]] = {}
+    usable_export: dict[str, dict[tuple[str, str], list[str]]] = {}
+    if requests:
+        try:
+            pages = focus.fetch_requests(
+                requests,
+                auth_file,
+                cancel_event=cancel_event,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[WARN] twig batch fetch failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            pages = []
+        for request, page in zip(requests, pages):
+            key = (request.target.stage, request.target.attr)
+            if page.error:
+                if page.error != "cancelled":
+                    print(f"[WARN] twig {key[0]}/{key[1]}: {page.error}")
+                continue
+            templates = extract_templates(page.html or "")
+            if not templates:
+                print(
+                    f"[WARN] twig {key[0]}/{key[1]}: no template content "
+                    f"parsed; not cached"
+                )
+                continue
+            if request.target.stage == STAGE_INTERMEDIATE:
+                usable_inter.setdefault(request.site_id, {})[key] = templates
+            else:
+                usable_export.setdefault(request.channel_id, {})[key] = (
+                    templates
+                )
+
+    for site_id, updates in usable_inter.items():
+        update_cache(
+            intermediate_cache_path(opts.twig_cache_dir, site_id), updates
+        )
+        inter_cache_by_site.setdefault(site_id, {}).update(updates)
+    for channel_id, updates in usable_export.items():
+        update_cache(
+            export_cache_path(opts.twig_cache_dir, channel_id), updates
+        )
+
+    for plan in plans:
+        sel = plan.result.selection
+        wanted = {t.key for t in plan.targets}
+        if usable_inter:
+            for key, values in usable_inter.get(sel.site_id, {}).items():
+                if key in wanted:
+                    plan.templates[key] = values
+        if usable_export:
+            for key, values in usable_export.get(sel.channel_id, {}).items():
+                if key in wanted:
+                    plan.templates[key] = values
+        if not plan.templates:
+            continue
+        try:
+            augmented = augment_rows(plan.result.rows, plan.templates)
+            if augmented.added:
+                plan.result.rows = augmented.rows
+                plan.result.twig_rows = augmented.twig_indexes
+                print(
+                    f"[INFO] twig: +{augmented.added} row(s) for "
+                    f"{sel.channel_name}"
+                )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[WARN] twig enrichment skipped for {sel.channel_name}: "
+                f"{type(exc).__name__}: {exc}"
+            )

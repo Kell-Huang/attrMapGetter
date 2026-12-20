@@ -18,10 +18,15 @@ class PipelineWorker(QThread):
                                     "writing", "done"
         progress(int, int, object, str)
                                     (done, total, Selection, status)
+                                    status is "cached"/"ok"/"failed"/
+                                    "cancelled" while fetching and
+                                    "written"/"cancelled" while writing
         rulebox_progress(int, int, int, int, str)
                                     (done_feeds, total_feeds,
                                      done_requests, total_requests, message)
         result_ready(object)        a ChannelResult, once per selection
+        warning(str)                [WARN] lines from the report writer
+                                    (e.g. Excel cell-limit truncation)
         succeeded(object, object)   (list[ChannelResult], list[Path])
                                     list[Path] is the written report paths:
                                     per-channel reports (in project/site
@@ -50,6 +55,7 @@ class PipelineWorker(QThread):
     progress = Signal(int, int, object, str)
     rulebox_progress = Signal(int, int, int, int, str)
     result_ready = Signal(object)
+    warning = Signal(str)
     succeeded = Signal(object, object)
     failed = Signal(str)
 
@@ -88,6 +94,7 @@ class PipelineWorker(QThread):
                 on_progress=self._emit_progress,
                 on_result=self._emit_result,
                 on_rulebox_progress=self._emit_rulebox_progress,
+                on_warning=self._emit_warning,
                 cancel_event=self._cancel_event,
             )
         except pipeline.PipelineError as exc:
@@ -129,6 +136,9 @@ class PipelineWorker(QThread):
 
     def _emit_result(self, res: ChannelResult) -> None:
         self.result_ready.emit(res)
+
+    def _emit_warning(self, message: str) -> None:
+        self.warning.emit(message)
 
 
 def default_options(out_dir: Path | str | None = None) -> PipelineOptions:

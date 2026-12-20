@@ -209,9 +209,12 @@ def _on_rulebox_progress(
 def _on_result(result) -> None:
     sel = result.selection
     if result.error:
-        # result.error already carries the "ERROR: " prefix set by the
-        # pipeline / fetcher. Do not add another one here.
-        print(f"      -> {redact_token(result.error)}")
+        if result.cancelled:
+            print("      -> cancelled")
+        else:
+            # result.error already carries the "ERROR: " prefix set by the
+            # pipeline / fetcher. Do not add another one here.
+            print(f"      -> {redact_token(result.error)}")
     else:
         rows = len(result.rows or [])
         cols = 6 if result.has_export else 4
@@ -305,12 +308,19 @@ def run(opts: PipelineOptions | None = None) -> int:
 
     # -- summary --------------------------------------------------------
     succeeded = sum(1 for r in results if r.succeeded)
-    failed = len(results) - succeeded
+    cancelled = sum(1 for r in results if r.cancelled)
+    failed = len(results) - succeeded - cancelled
     reports_dir = opts.report_dir
 
     print()
     print("=" * 60)
-    print(f"Done: {succeeded} succeeded, {failed} failed.")
+    if cancelled:
+        print(
+            f"Done: {succeeded} succeeded, {cancelled} cancelled, "
+            f"{failed} failed."
+        )
+    else:
+        print(f"Done: {succeeded} succeeded, {failed} failed.")
     if report_paths:
         print(f"Reports: {reports_dir}  ({len(report_paths)} file(s))")
         for path in report_paths:
@@ -320,7 +330,7 @@ def run(opts: PipelineOptions | None = None) -> int:
         print(f"Errors:  {reports_dir / ERRORS_FILENAME}")
     print("=" * 60)
 
-    if failed == 0:
+    if failed == 0 and cancelled == 0:
         return 0
     if succeeded == 0:
         return 3

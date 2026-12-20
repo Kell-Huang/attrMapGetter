@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import unittest
 import warnings
 from pathlib import Path
@@ -21,7 +22,7 @@ try:
 except Exception:  # noqa: BLE001
     HAS_GUI = False
 
-from core.models import PipelineOptions
+from core.models import ChannelResult, PipelineOptions
 
 
 @unittest.skipUnless(HAS_GUI, "PySide6 / offscreen GUI not available")
@@ -181,6 +182,92 @@ class GuiOptionTests(unittest.TestCase):
         window = self._window(PipelineOptions(group_by_site=False))
         self.assertFalse(window._group_site_check.isChecked())
 
+    def test_writing_progress_updates_status_bar_and_label(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        window._on_progress(
+            2, 5, make_selection("500", channel_name="Feed X"), "written"
+        )
+        self.assertEqual(window._progress_bar.value(), 40)
+        self.assertEqual(window._progress_label.text(), "2/5")
+        self.assertEqual(window._status_value.text(), "Writing 2/5")
+        self.assertIn("[written]", window._log_view.toPlainText())
+
+    def test_cancel_while_fetching_unloaded_channels_sets_event(self) -> None:
+        window = self._window()
+        cancel_event = threading.Event()
+        window._fetching_worker = True
+        window._fetch_cancel_event = cancel_event
+        window._cancel_button.setEnabled(True)
+        window._on_cancel_clicked()
+        self.assertTrue(cancel_event.is_set())
+        self.assertFalse(window._cancel_button.isEnabled())
+        self.assertIn("Cancel requested", window._log_view.toPlainText())
+
+    def test_fetch_unloaded_selections_checks_cancel_event(self) -> None:
+        window = self._window()
+        window._client = mock.MagicMock()
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with self.assertRaises(main_window._FetchCancelled):
+            window._fetch_unloaded_selections([], [], [], cancel_event)
+        window._client.list_sites.assert_not_called()
+
+    def test_cancelled_fetch_loaded_does_not_start_pipeline(self) -> None:
+        window = self._window()
+        started: list[tuple] = []
+        window._begin_pipeline = lambda selections, opts: started.append(
+            (selections, opts)
+        )
+        cancel_event = threading.Event()
+        cancel_event.set()
+        window._fetching_worker = True
+        window._fetch_cancel_event = cancel_event
+        window._on_fetch_channels_loaded([], PipelineOptions(out_dir=self.tmp))
+        self.assertEqual(started, [])
+        self.assertFalse(window._fetching_worker)
+        self.assertEqual(window._status_value.text(), "Cancelled")
+        self.assertIsNone(window._fetch_cancel_event)
+
+    def test_succeeded_with_cancelled_channels_reports_cancelled(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        ok = ChannelResult(
+            selection=make_selection("500", channel_name="Feed OK"),
+            rows=[["Imp", "R", "Inter", "Main Source"]],
+            has_export=False,
+        )
+        cancelled = ChannelResult(
+            selection=make_selection("501", channel_name="Feed Skip"),
+            error="ERROR: cancelled",
+        )
+        calls: list[tuple[str, str]] = []
+        with mock.patch.object(
+            main_window,
+            "_information",
+            side_effect=lambda parent, title, msg: calls.append((title, msg)),
+        ):
+            window._on_succeeded([ok, cancelled], [self.tmp / "report.xlsx"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "Cancelled")
+        self.assertIn("1 channel(s) cancelled", calls[0][1])
+        self.assertNotIn("failed", calls[0][1].lower())
+        self.assertIn("cancelled", window._status_value.text())
+
+        calls.clear()
+        with mock.patch.object(
+            main_window,
+            "_information",
+            side_effect=lambda parent, title, msg: calls.append((title, msg)),
+        ), mock.patch.object(main_window, "_warning") as warning:
+            window._on_succeeded([cancelled], [])
+        self.assertEqual(calls[0][0], "Cancelled")
+        self.assertIn("Run cancelled", calls[0][1])
+        warning.assert_not_called()
+        self.assertEqual(window._status_value.text(), "Cancelled")
+
     def test_rulebox_progress_updates_bar_status_and_log(self) -> None:
         window = self._window()
         window._on_rulebox_progress(
@@ -202,6 +289,24 @@ class GuiOptionTests(unittest.TestCase):
         log_text = window._log_view.toPlainText()
         self.assertIn("[WARNING]", log_text)
         self.assertIn("HTTP 500", log_text)
+
+    def test_pipeline_truncation_warning_reaches_log_panel(self) -> None:
+        window = self._window()
+        window._on_pipeline_warning(
+            "[WARN] Report Feed X (500): 2 cell(s) truncated at Excel's "
+            "32,767-char limit (max 40,000 chars omitted at Intermediate / Inter)"
+        )
+        log_text = window._log_view.toPlainText()
+        self.assertIn("[WARNING]", log_text)
+        self.assertIn("Feed X (500): 2 cell(s) truncated", log_text)
+        self.assertNotIn("[WARN]", log_text)
+
+        worker = gui.PipelineWorker([], PipelineOptions(out_dir=self.tmp))
+        self.addCleanup(worker.deleteLater)
+        seen: list[str] = []
+        worker.warning.connect(seen.append)
+        worker._emit_warning("[WARN] Report truncation summary: test")
+        self.assertEqual(seen, ["[WARN] Report truncation summary: test"])
 
     def test_drop_login_worker_suppresses_unconnected_disconnect_warnings(self) -> None:
         worker = gui.LoginWorker(self.tmp / "auth.json")

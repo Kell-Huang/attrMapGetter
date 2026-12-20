@@ -140,6 +140,15 @@ class SettingsTests(unittest.TestCase):
         self.assertIn("write_workers", data["report"])
         self.assertIn("group_by_site", data["report"])
         self.assertTrue(data["report"]["group_by_site"])
+        lists = data["report"]["rulebox_lists"]
+        self.assertEqual(lists["sheet_name"], "Rulebox Lists")
+        self.assertEqual(
+            lists["param_names"], ["search", "input", "search_values"]
+        )
+        self.assertEqual(lists["min_values"], 100)
+        self.assertEqual(lists["min_chars"], 5000)
+        self.assertEqual(lists["preview_values"], 10)
+        self.assertEqual(lists["preview_max_chars"], 500)
 
 
 if __name__ == "__main__":

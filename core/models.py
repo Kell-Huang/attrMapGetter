@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .settings import resolve_path, section
+
+if TYPE_CHECKING:
+    from .connections import ConnectionMap
 
 _hosts = section("hosts")
 _paths = section("paths")
 _pipeline = section("http")["pipeline"]
+_report = section("report")
 
 # REST API host (config/settings.json hosts.api_base_url).
 DEFAULT_API_BASE_URL = str(_hosts["api_base_url"]).rstrip("/")
@@ -122,6 +127,13 @@ class ChannelResult:
     twig_rows: set[int] = field(default_factory=set)
     # Applied rulebox details from core.rulebox (empty when not requested).
     ruleboxes: list = field(default_factory=list)
+    # Main/Sub/Warning connection links parsed from the overview HTML
+    # (core.connections.ConnectionMap). None when unavailable.
+    connections: "ConnectionMap | None" = None
+    # (stage, attribute-lower) targets whose rulebox detail page was
+    # confirmed to contain no ruleboxes; the reporter marks their incoming
+    # connections as "Error Connection".
+    empty_ruleboxes: set[tuple[str, str]] = field(default_factory=set)
 
     def __setattr__(self, name: str, value: object) -> None:
         # Guard: selection must not be replaced after construction.
@@ -154,6 +166,9 @@ class PipelineOptions:
     rulebox_stages: tuple[str, ...] = ()
     rulebox_attrs: tuple[str, ...] = ()
     rulebox_attr_match: str = "exact"
+    # When True (default), per-channel reports go into
+    # reports/{project}/{site}/; when False, reports/{project}/.
+    group_by_site: bool = bool(_report.get("group_by_site", True))
 
     @property
     def html_dir(self) -> Path:

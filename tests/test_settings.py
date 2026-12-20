@@ -137,6 +137,9 @@ class SettingsTests(unittest.TestCase):
         self.assertIn("jitter", data["http"]["retry"])
         self.assertIn("rulebox_channel_workers", data["http"])
         self.assertIn("rulebox_summary_prefix", data["report"])
+        self.assertIn("write_workers", data["report"])
+        self.assertIn("group_by_site", data["report"])
+        self.assertTrue(data["report"]["group_by_site"])
 
 
 if __name__ == "__main__":

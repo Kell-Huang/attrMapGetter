@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from attInvestigator import AttrInvestigator
 
+from . import connections as connection_analysis
+from .connections import ConnectionMap
 from .settings import section
 
 # Markers required by AttrInvestigator.PageSplitter to succeed.
@@ -13,6 +16,15 @@ _REQUIRED_MARKERS = tuple(section("validation")["page_markers"])
 
 class ParseError(Exception):
     """Raised when an HTML file cannot be parsed into attribute rows."""
+
+
+@dataclass
+class ParsedPage:
+    """Rows plus connection classification from one slimedit page."""
+
+    rows: list[list[str]]
+    has_export: bool
+    connections: ConnectionMap | None = None
 
 
 def parse_html(html_path: Path | str) -> tuple[list[list[str]], bool]:
@@ -26,6 +38,16 @@ def parse_html(html_path: Path | str) -> tuple[list[list[str]], bool]:
     Raises ParseError on any failure: bad input type, missing file,
     unreadable file, missing markers (ValueError from PageSplitter), or
     any unexpected exception raised by the upstream parsers.
+    """
+    page = parse_page(html_path)
+    return page.rows, page.has_export
+
+
+def parse_page(html_path: Path | str) -> ParsedPage:
+    """Parse a page and attach its Main/Sub connection map.
+
+    The connection classification is best-effort: a failure there must
+    never reject a page that otherwise parsed into rows.
     """
     # -- normalize input --------------------------------------------------
     try:
@@ -74,7 +96,17 @@ def parse_html(html_path: Path | str) -> tuple[list[list[str]], bool]:
     except Exception as exc:  # noqa: BLE001
         raise ParseError(f"clear_data failed: {type(exc).__name__}: {exc}") from exc
 
-    return inv.complete_attrs, inv.has_export
+    try:
+        connection_map = connection_analysis.from_sections(
+            inv.import_section,
+            inv.inter_section,
+            inv.export_section,
+            inv.has_export,
+        )
+    except Exception:  # noqa: BLE001
+        connection_map = None
+
+    return ParsedPage(inv.complete_attrs, inv.has_export, connection_map)
 
 
 # ---------------------------------------------------------------------------

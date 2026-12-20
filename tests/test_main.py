@@ -27,6 +27,7 @@ class MainArgumentTests(unittest.TestCase):
             args.out, settings.resolve_path(settings.section("paths")["out_dir"])
         )
         self.assertFalse(args.refresh)
+        self.assertFalse(args.no_site_folders)
         self.assertFalse(args.rulebox)
         self.assertFalse(args.rulebox_intermediate)
         self.assertEqual(args.rulebox_attrs, "")
@@ -66,7 +67,30 @@ class MainArgumentTests(unittest.TestCase):
         self.assertEqual(opts.rulebox_attrs, ("a", "b"))
         self.assertEqual(opts.rulebox_attr_match, "exact")
         self.assertTrue(opts.refresh)
+        self.assertTrue(opts.group_by_site)
         self.assertEqual(opts.out_dir, self.tmp)
+
+    def test_no_site_folders_flag_disables_grouping(self) -> None:
+        with mock.patch.object(ui_cli, "run", return_value=0) as run:
+            rc = app_main.main(["--ui", "cli", "--no-site-folders"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(run.call_args.args[0].group_by_site)
+
+    def test_group_by_site_setting_is_used_without_flag(self) -> None:
+        real_section = settings.section
+
+        def fake_section(name):
+            data = real_section(name)
+            if name == "report":
+                data = dict(data)
+                data["group_by_site"] = False
+            return data
+
+        with mock.patch.object(settings, "section", side_effect=fake_section):
+            with mock.patch.object(ui_cli, "run", return_value=0) as run:
+                rc = app_main.main(["--ui", "cli"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(run.call_args.args[0].group_by_site)
 
     def test_cli_broad_attr_match_passed_through(self) -> None:
         with mock.patch.object(ui_cli, "run", return_value=0) as run:

@@ -39,9 +39,11 @@ def run(
     Returns (results, report_paths):
       * results       -- one ChannelResult per Selection, in input order
       * report_paths  -- list of .xlsx paths: per-channel reports in
-                         project subfolders, followed by the cross-channel
-                         Ruleboxes summary workbook at the reports root
-                         when at least one rulebox was retrieved; empty
+                         project/site subfolders (project-only subfolders
+                         when opts.group_by_site is False), followed by
+                         the cross-channel Ruleboxes summary workbook at
+                         the reports root when at least one rulebox was
+                         retrieved; empty
                          when nothing was written (no successful results,
                          or an empty run). _errors.xlsx is not included;
                          locate it via opts.report_dir.
@@ -99,7 +101,11 @@ def run(
 
     ordered = [results_by_cid[sel.channel_id] for sel in selections]
     try:
-        report_paths = reporter.write_reports(ordered, opts.report_dir)
+        report_paths = reporter.write_reports(
+            ordered,
+            opts.report_dir,
+            group_by_site=opts.group_by_site,
+        )
     except reporter.ReportError as exc:
         raise PipelineError(f"report write failed: {exc}") from exc
 
@@ -198,9 +204,10 @@ def _run_parse(
             continue
 
         try:
-            rows, has_export = parser.parse_html(res.html_path)
-            res.rows = rows
-            res.has_export = has_export
+            page = parser.parse_page(res.html_path)
+            res.rows = page.rows
+            res.has_export = page.has_export
+            res.connections = page.connections
         except parser.ParseError as exc:
             res.error = f"ERROR: parse failed: {exc}"
         except Exception as exc:  # noqa: BLE001

@@ -61,6 +61,8 @@
     "errors_filename": "_errors.xlsx",
     "rulebox_sheet_name": "Ruleboxes",
     "rulebox_summary_prefix": "Ruleboxes_summary",
+    "write_workers": 0,
+    "group_by_site": true,
     "timestamp_format": "%Y%m%d_%H%M%S"
   }
 }

@@ -3,10 +3,12 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from openpyxl import Workbook, load_workbook
 
 from core import reporter, rulebox
+from core.connections import ConnectionMap
 from core.models import ChannelResult
 from tests import make_selection
 
@@ -137,17 +139,20 @@ class ChannelBlockTests(unittest.TestCase):
         next_row = reporter._write_channel_block(ws, 1, result)
         self.assertEqual(next_row, 5)
         self.assertEqual(
-            [ws.cell(2, c).value for c in range(1, 5)], reporter.HEADER_4
+            [ws.cell(2, c).value for c in range(1, 6)], reporter.HEADER_4
         )
-        self.assertIsNone(ws.cell(2, 5).value)
+        self.assertIsNone(ws.cell(2, 6).value)
         self.assertIn("500", ws.cell(1, 1).value)
-        self.assertIn("A1:D1", [str(r) for r in ws.merged_cells.ranges])
+        self.assertIn("A1:E1", [str(r) for r in ws.merged_cells.ranges])
         self.assertEqual(ws.cell(3, 1).value, "Imp")
+        self.assertEqual(ws.cell(3, 2).value, "—")  # no link info -> dash
+        self.assertEqual(ws.cell(3, 4).value, "Inter")
         self.assertIsNone(ws.cell(4, 1).value)  # blank values become empty cells
+        self.assertEqual(ws.cell(4, 2).value, "—")
         # Twig row is highlighted.
         self.assertEqual(ws.cell(4, 1).fill.fill_type, "solid")
         # Orphan intermediate cell is highlighted (import missing).
-        self.assertEqual(ws.cell(4, 3).fill.fill_type, "solid")
+        self.assertEqual(ws.cell(4, 4).fill.fill_type, "solid")
 
     def test_6_column_block(self) -> None:
         wb = Workbook()
@@ -160,10 +165,122 @@ class ChannelBlockTests(unittest.TestCase):
         next_row = reporter._write_channel_block(ws, 1, result)
         self.assertEqual(next_row, 4)
         self.assertEqual(
-            [ws.cell(2, c).value for c in range(1, 7)], reporter.HEADER_6
+            [ws.cell(2, c).value for c in range(1, 9)], reporter.HEADER_6
         )
-        self.assertIn("A1:F1", [str(r) for r in ws.merged_cells.ranges])
-        self.assertEqual(ws.cell(3, 6).value, "Src")
+        self.assertIn("A1:H1", [str(r) for r in ws.merged_cells.ranges])
+        self.assertEqual(
+            [ws.cell(3, c).value for c in range(1, 9)],
+            ["Imp", "—", "R", "Inter", "—", "ExpRule", "Exp", "Src"],
+        )
+
+
+class ConnectionColumnTests(unittest.TestCase):
+    def _write(self, result):
+        wb = Workbook()
+        ws = wb.active
+        reporter._write_channel_block(ws, 1, result)
+        return ws
+
+    def test_main_sub_warning_and_error_labels_and_fills(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[
+                ["ImpMain", "IR", "Inter", "ER", "ExpMain", "Src"],
+                ["ImpSub", "IR", "Inter", "ER", "ExpSub", "Src"],
+                ["[Column not defined]", "IR", "Inter", "ER", "ExpMain", "Src"],
+                ["ImpMain", "IR", "Broken", "ER", "ExpBroken", "Src"],
+                [" ", "IR", "Inter", "ER", "ExpMain", "Src"],
+                ["ImpMain", "IR", "Inter", "ER", " ", "Src"],
+            ],
+            has_export=True,
+            connections=ConnectionMap(
+                import_links={
+                    ("ImpMain", "Inter"): "Main",
+                    ("ImpSub", "Inter"): "Sub",
+                    ("[Column not defined]", "Inter"): "Warning Connection",
+                    ("ImpMain", "Broken"): "Main",
+                },
+                export_links={
+                    ("Inter", "ExpMain"): "Main",
+                    ("Inter", "ExpSub"): "Sub",
+                    ("Broken", "ExpBroken"): "Main",
+                },
+            ),
+            empty_ruleboxes={
+                ("intermediate", "broken"),
+                ("export", "expbroken"),
+            },
+        )
+        ws = self._write(result)
+        self.assertEqual(
+            [ws.cell(2, c).value for c in range(1, 9)], reporter.HEADER_6
+        )
+        expected = [
+            ("Main", "Main"),
+            ("Sub", "Sub"),
+            ("Warning Connection", "Main"),
+            ("Error Connection", "Error Connection"),
+            ("—", "Main"),
+            ("Main", "—"),
+        ]
+        for offset, (imp_label, exp_label) in enumerate(expected):
+            row = 3 + offset
+            self.assertEqual(ws.cell(row, 2).value, imp_label)
+            self.assertEqual(ws.cell(row, 5).value, exp_label)
+
+        def color(cell) -> str:
+            return str(cell.fill.start_color.rgb)
+
+        self.assertNotEqual(ws.cell(3, 2).fill.fill_type, "solid")
+        self.assertTrue(color(ws.cell(4, 2)).endswith("E3F2FD"))
+        self.assertTrue(color(ws.cell(4, 5)).endswith("E3F2FD"))
+        self.assertTrue(color(ws.cell(5, 2)).endswith("FFF2CC"))
+        self.assertTrue(color(ws.cell(6, 2)).endswith("FDE7E9"))
+        self.assertTrue(color(ws.cell(6, 5)).endswith("FDE7E9"))
+
+    def test_error_requires_confirmed_empty_rulebox_target(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[["ImpMain", "IR", "Broken", "ER", "ExpBroken", "Src"]],
+            has_export=True,
+            connections=ConnectionMap(
+                import_links={("ImpMain", "Broken"): "Main"},
+                export_links={("Broken", "ExpBroken"): "Main"},
+            ),
+        )
+        ws = self._write(result)
+        self.assertEqual(ws.cell(3, 2).value, "Main")
+        self.assertEqual(ws.cell(3, 5).value, "Main")
+
+    def test_twig_rows_label_only_the_synthetic_edge(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[
+                ["Imp", "R", "Inter", "ER", "Exp", "Src"],
+                ["ImpTwigRef", "R", "Inter", "ER", "Exp", "Src"],
+                ["Imp", "R", "Inter", "ER", "ExpTwig", "Src"],
+            ],
+            twig_rows={1, 2},
+            has_export=True,
+            connections=ConnectionMap(
+                import_links={("Imp", "Inter"): "Main"},
+                # The synthetic pairs (ImpTwigRef -> Inter, Inter -> ExpTwig)
+                # are deliberately absent from the parsed graph.
+                export_links={("Inter", "Exp"): "Main"},
+            ),
+        )
+        ws = self._write(result)
+        # Normal row.
+        self.assertEqual(ws.cell(3, 2).value, "Main")
+        self.assertEqual(ws.cell(3, 5).value, "Main")
+        # Intermediate-template twig row: synthetic import edge, real export.
+        self.assertEqual(ws.cell(4, 2).value, "Twig Reference")
+        self.assertEqual(ws.cell(4, 5).value, "Main")
+        # Export-template twig row: real import edge, synthetic export edge.
+        self.assertEqual(ws.cell(5, 2).value, "Main")
+        self.assertEqual(ws.cell(5, 5).value, "Twig Reference")
+        self.assertEqual(ws.cell(4, 2).fill.fill_type, "solid")
+        self.assertEqual(ws.cell(5, 5).fill.fill_type, "solid")
 
 
 class RuleboxesSheetTests(unittest.TestCase):
@@ -262,6 +379,181 @@ class RuleboxesSheetTests(unittest.TestCase):
             self.assertEqual(cell.data_type, "s")
 
 
+class FirstSheetDetailedRuleboxTests(unittest.TestCase):
+    def _write(self, result):
+        wb = Workbook()
+        ws = wb.active
+        reporter._write_channel_block(ws, 1, result)
+        return wb, ws
+
+    def test_replaces_rule_and_export_rule_with_detailed_text(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[
+                ["Imp1", "IntTitle", "InterA", "ExpTitle", "ExpAttr", "Src1"],
+                ["Imp2", "IntTitle2", "InterB", "ExpTitle", "ExpAttr", "Src2"],
+            ],
+            has_export=True,
+            ruleboxes=[
+                _make_box(
+                    stage="intermediate",
+                    attribute="InterA",
+                    display_title="Int Box",
+                    order=1,
+                    params=(
+                        rulebox.RuleBoxParam(
+                            "Mode", "mode", "text", "keep"
+                        ),
+                    ),
+                ),
+                _make_box(
+                    stage="export",
+                    attribute="ExpAttr",
+                    display_title="Exp One",
+                    order=1,
+                    params=(
+                        rulebox.RuleBoxParam(
+                            "Value", "value", "text", "1"
+                        ),
+                    ),
+                ),
+                _make_box(
+                    stage="export",
+                    attribute="expattr",
+                    display_title="Exp Two",
+                    order=2,
+                ),
+            ],
+        )
+        _wb, ws = self._write(result)
+        detail_export = "1.Exp One\nValue: 1\n\n2.Exp Two"
+        self.assertEqual(ws.cell(3, 1).value, "Imp1")
+        self.assertEqual(ws.cell(3, 3).value, "Int Box\nMode: keep")
+        self.assertEqual(ws.cell(3, 4).value, "InterA")
+        self.assertEqual(ws.cell(3, 6).value, detail_export)
+        self.assertEqual(ws.cell(3, 7).value, "ExpAttr")
+        self.assertEqual(ws.cell(3, 8).value, "Src1")
+        # Rows sharing the same Export attribute also get the detail.
+        self.assertEqual(ws.cell(4, 3).value, "IntTitle2")
+        self.assertEqual(ws.cell(4, 6).value, detail_export)
+        for col in (3, 6):
+            self.assertTrue(ws.cell(3, col).alignment.wrap_text)
+        self.assertGreater(
+            ws.row_dimensions[3].height, reporter.ROW_HEIGHT_DATA
+        )
+        self.assertEqual(
+            [ws.cell(2, c).value for c in range(1, 9)],
+            reporter.HEADER_6,
+        )
+
+    def test_4_column_sheet_replaces_only_rule_column(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[["Imp1", "IntTitle", "InterA", "Src1"]],
+            has_export=False,
+            ruleboxes=[
+                _make_box(
+                    stage="intermediate",
+                    attribute="InterA",
+                    display_title="Int Box",
+                    params=(
+                        rulebox.RuleBoxParam(
+                            "Mode", "mode", "text", "keep"
+                        ),
+                    ),
+                ),
+            ],
+        )
+        _wb, ws = self._write(result)
+        self.assertEqual(ws.cell(3, 3).value, "Int Box\nMode: keep")
+        self.assertEqual(ws.cell(3, 5).value, "Src1")
+
+    def test_detailed_boxes_keep_order_and_paused_state(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[
+                ["Imp1", "IntTitle", "InterA", "ExpTitle", "ExpAttr", "Src1"],
+            ],
+            has_export=True,
+            ruleboxes=[
+                _make_box(
+                    stage="intermediate",
+                    attribute="InterA",
+                    display_title="Int Box",
+                    paused=True,
+                ),
+                _make_box(
+                    stage="export",
+                    attribute="ExpAttr",
+                    display_title="Exp One",
+                    order=1,
+                    paused=True,
+                ),
+                _make_box(
+                    stage="export",
+                    attribute="expattr",
+                    display_title="Exp Two",
+                    order=2,
+                    params=(
+                        rulebox.RuleBoxParam("Value", "value", "text", "2"),
+                    ),
+                ),
+            ],
+        )
+        _wb, ws = self._write(result)
+        # Single box: no number (same as the overview rule text).
+        self.assertEqual(
+            ws.cell(3, 3).value, "Int Box(🚫Paused)"
+        )
+        # Several boxes: numbered in rule order, paused marker on the title.
+        self.assertEqual(
+            ws.cell(3, 6).value,
+            "1.Exp One(🚫Paused)\n\n2.Exp Two\nValue: 2",
+        )
+
+    def test_original_rule_text_kept_without_matching_box(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[["Imp1", "IntTitle", "InterA", "ExpTitle", "ExpAttr", "Src1"]],
+            has_export=True,
+            ruleboxes=[
+                _make_box(
+                    stage="export",
+                    attribute="OtherAttr",
+                    display_title="Other Box",
+                )
+            ],
+        )
+        _wb, ws = self._write(result)
+        self.assertEqual(ws.cell(3, 3).value, "IntTitle")
+        self.assertEqual(ws.cell(3, 6).value, "ExpTitle")
+
+    def test_detailed_rulebox_formula_like_text_stays_text(self) -> None:
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[["Imp1", "IntTitle", "InterA", "ExpTitle", "ExpAttr", "Src1"]],
+            has_export=True,
+            ruleboxes=[
+                _make_box(
+                    stage="export",
+                    attribute="ExpAttr",
+                    display_title="=SUM(1)",
+                )
+            ],
+        )
+        tmp = Path(tempfile.mkdtemp(prefix="amg_first_sheet_"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(tmp, ignore_errors=True)
+        )
+        path = tmp / "out.xlsx"
+        wb, ws = self._write(result)
+        wb.save(path)
+        reloaded = load_workbook(path, data_only=False)
+        cell = reloaded.active.cell(3, 6)
+        self.assertEqual(cell.value, "=SUM(1)")
+        self.assertEqual(cell.data_type, "s")
+
+
 class WriteReportsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="amg_write_reports_"))
@@ -281,7 +573,7 @@ class WriteReportsTests(unittest.TestCase):
         )
         paths = reporter.write_reports([self.ok_result, failed], self.tmp)
         self.assertEqual(len(paths), 1)
-        self.assertEqual(paths[0].parent, self.tmp / "My Project")
+        self.assertEqual(paths[0].parent, self.tmp / "My Project" / "Site")
         self.assertEqual(paths[0].name.split("__")[0], "Channel")
         self.assertTrue(paths[0].exists())
         errors_path = self.tmp / reporter.ERRORS_FILENAME
@@ -294,6 +586,140 @@ class WriteReportsTests(unittest.TestCase):
         err_ws = err_wb["Errors"]
         self.assertEqual(err_ws.cell(2, 4).value, "501")
         self.assertEqual(err_ws.cell(2, 6).value, "ERROR: boom")
+
+    def test_reports_grouped_by_project_and_site(self) -> None:
+        results = [
+            ChannelResult(
+                selection=make_selection(
+                    "500", project_name="Proj", site_id="100",
+                    site_name="Shop A", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+            ChannelResult(
+                selection=make_selection(
+                    "501", project_name="Proj", site_id="200",
+                    site_name="Shop B", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+            ChannelResult(
+                selection=make_selection(
+                    "502", project_name="Proj", site_id="100",
+                    site_name="Shop A", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+        ]
+        paths = reporter.write_reports(results, self.tmp)
+        self.assertEqual(
+            [p.parent for p in paths],
+            [
+                self.tmp / "Proj" / "Shop A",
+                self.tmp / "Proj" / "Shop B",
+                self.tmp / "Proj" / "Shop A",
+            ],
+        )
+        # Duplicate channel names are only disambiguated inside one site.
+        self.assertEqual(paths[0].name.split("__")[0], "Feed")
+        self.assertEqual(paths[1].name.split("__")[0], "Feed")
+        self.assertTrue(paths[2].name.startswith("Feed__502__"))
+        for path in paths:
+            self.assertTrue(path.exists())
+
+    def test_duplicate_site_names_get_site_id_suffix(self) -> None:
+        results = [
+            ChannelResult(
+                selection=make_selection(
+                    "500", project_name="Proj", site_id="100",
+                    site_name="Shop", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+            ChannelResult(
+                selection=make_selection(
+                    "501", project_name="Proj", site_id="200",
+                    site_name="Shop", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+        ]
+        paths = reporter.write_reports(results, self.tmp)
+        self.assertEqual(
+            [p.parent.name for p in paths], ["Shop", "Shop__200"]
+        )
+        self.assertEqual(paths[0].parent.parent, self.tmp / "Proj")
+        self.assertEqual(paths[1].parent.parent, self.tmp / "Proj")
+
+    def test_group_by_site_false_writes_under_project_only(self) -> None:
+        results = [
+            ChannelResult(
+                selection=make_selection(
+                    "500", project_name="Proj", site_id="100",
+                    site_name="Shop A", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+            ChannelResult(
+                selection=make_selection(
+                    "501", project_name="Proj", site_id="200",
+                    site_name="Shop B", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+        ]
+        paths = reporter.write_reports(results, self.tmp, group_by_site=False)
+        self.assertEqual(
+            [p.parent for p in paths], [self.tmp / "Proj", self.tmp / "Proj"]
+        )
+        self.assertEqual(paths[0].name.split("__")[0], "Feed")
+        self.assertTrue(paths[1].name.startswith("Feed__501__"))
+        for path in paths:
+            self.assertTrue(path.exists())
+
+    def test_group_by_site_default_reads_settings(self) -> None:
+        flat = dict(reporter._report)
+        flat["group_by_site"] = False
+        with mock.patch.object(reporter, "_report", flat):
+            paths = reporter.write_reports([self.ok_result], self.tmp)
+        self.assertEqual(paths[0].parent, self.tmp / "My Project")
+
+    def test_case_only_site_and_channel_names_do_not_collide(self) -> None:
+        results = [
+            ChannelResult(
+                selection=make_selection(
+                    "500", project_name="Proj", site_id="100",
+                    site_name="Shop", channel_name="Feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+            ChannelResult(
+                selection=make_selection(
+                    "501", project_name="Proj", site_id="200",
+                    site_name="shop", channel_name="feed",
+                ),
+                rows=[["Imp", "Rule", "Inter", "Main Source"]],
+                has_export=False,
+            ),
+        ]
+        paths = reporter.write_reports(results, self.tmp)
+        self.assertEqual(paths[0].parent.name.casefold(), "shop")
+        self.assertEqual(paths[1].parent.name.casefold(), "shop__200")
+
+        flat_dir = self.tmp / "flat"
+        flat = reporter.write_reports(results, flat_dir, group_by_site=False)
+        self.assertEqual(
+            flat[0].name.split("__")[0].casefold(), "feed"
+        )
+        self.assertTrue(flat[1].name.startswith("feed__501__"))
 
     def test_stale_errors_file_removed_when_no_failures(self) -> None:
         stale = self.tmp / reporter.ERRORS_FILENAME
@@ -509,6 +935,113 @@ class RuleboxSummaryTests(unittest.TestCase):
         paths = reporter.write_reports([result], self.tmp)
         self.assertEqual(len(paths), 1)
         self.assertFalse(any(p.parent == self.tmp for p in paths))
+
+    def test_summary_streamed_row_height_and_styles(self) -> None:
+        box = _make_box(
+            attribute="Inter",
+            stage="intermediate",
+            display_title="Box Title",
+            description="Some description text " * 6,
+            params=(
+                rulebox.RuleBoxParam("Mode", "mode", "select", "Text After"),
+                rulebox.RuleBoxParam("Template", "template", "textarea", "a\nb\nc"),
+            ),
+        )
+        result = ChannelResult(
+            selection=make_selection("500"),
+            rows=[["Imp", "Rule", "Inter", "Main Source"]],
+            has_export=False,
+            ruleboxes=[box],
+        )
+        paths = reporter.write_reports([result], self.tmp, workers=1)
+        wb = load_workbook(paths[-1])
+        ws = wb["Ruleboxes"]
+        self.assertEqual(ws.freeze_panes, "A2")
+        self.assertEqual(ws.auto_filter.ref, "A1:T2")
+        self.assertEqual(
+            ws.row_dimensions[1].height, reporter.ROW_HEIGHT_HEADER
+        )
+        title, description, detailed = reporter._rulebox_display(box)
+        self.assertEqual(
+            ws.row_dimensions[2].height,
+            reporter._rulebox_row_height(title, description, detailed),
+        )
+        header = ws.cell(1, 1)
+        self.assertTrue(header.font.bold)
+        self.assertTrue(str(header.fill.start_color.rgb).endswith("1F4E78"))
+        self.assertTrue(header.alignment.wrap_text)
+        self.assertEqual(header.border.left.style, "thin")
+        # Wrap alignment follows the fixed wrap columns after reloading.
+        self.assertTrue(ws.cell(2, 13).alignment.wrap_text)
+        self.assertFalse(ws.cell(2, 8).alignment.wrap_text)
+        self.assertEqual(ws.cell(2, 1).border.bottom.style, "thin")
+
+
+class WriteWorkersTests(unittest.TestCase):
+    def test_resolve_write_workers(self) -> None:
+        self.assertEqual(reporter._resolve_write_workers(4, 1), 1)
+        self.assertEqual(reporter._resolve_write_workers(1, 5), 1)
+        self.assertEqual(reporter._resolve_write_workers(99, 3), 3)
+        self.assertGreaterEqual(reporter._resolve_write_workers(-1, 4), 1)
+        with mock.patch.object(reporter, "_report", {"write_workers": 2}):
+            self.assertEqual(reporter._resolve_write_workers(None, 4), 2)
+        with mock.patch.object(reporter, "_report", {}):
+            self.assertGreaterEqual(reporter._resolve_write_workers(None, 3), 1)
+
+    def test_parallel_write_matches_serial_and_keeps_order(self) -> None:
+        results = []
+        for i in range(3):
+            results.append(
+                ChannelResult(
+                    selection=make_selection(
+                        str(500 + i),
+                        project_name="Proj",
+                        channel_name=f"Feed {i}",
+                    ),
+                    rows=[["Imp", "R", "Inter", "Main Source"]],
+                    has_export=False,
+                    ruleboxes=[
+                        _make_box(
+                            attribute="Inter",
+                            stage="intermediate",
+                            display_title=f"Box {i}",
+                            box_id=str(600 + i),
+                        )
+                    ],
+                )
+            )
+        serial_dir = self._tmp("serial")
+        parallel_dir = self._tmp("parallel")
+        serial = reporter.write_reports(results, serial_dir, workers=1)
+        parallel = reporter.write_reports(results, parallel_dir, workers=2)
+        self.assertEqual(len(serial), 4)
+        self.assertEqual(len(parallel), 4)
+        self.assertEqual(
+            [p.relative_to(serial_dir).as_posix().split("__")[0] for p in serial],
+            [p.relative_to(parallel_dir).as_posix().split("__")[0] for p in parallel],
+        )
+        for serial_path, parallel_path in zip(serial, parallel):
+            serial_wb = load_workbook(serial_path, data_only=False)
+            parallel_wb = load_workbook(parallel_path, data_only=False)
+            self.assertEqual(serial_wb.sheetnames, parallel_wb.sheetnames)
+            for name in serial_wb.sheetnames:
+                serial_ws = serial_wb[name]
+                parallel_ws = parallel_wb[name]
+                self.assertEqual(
+                    (serial_ws.max_row, serial_ws.max_column),
+                    (parallel_ws.max_row, parallel_ws.max_column),
+                )
+                for row in range(1, serial_ws.max_row + 1):
+                    for col in range(1, serial_ws.max_column + 1):
+                        self.assertEqual(
+                            serial_ws.cell(row, col).value,
+                            parallel_ws.cell(row, col).value,
+                        )
+
+    def _tmp(self, name: str) -> Path:
+        path = Path(tempfile.mkdtemp(prefix=f"amg_parallel_{name}_"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(path, ignore_errors=True))
+        return path
 
 
 if __name__ == "__main__":

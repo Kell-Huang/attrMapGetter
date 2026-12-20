@@ -11,8 +11,97 @@ from openpyxl.styles import Alignment, Font, PatternFill
 
 
 def replace_separator(words: str) -> str:
-    """replace the "" separator with " & " """
-    return words.replace("", " & ")
+    """replace the "\x1f" separator with " & " """
+    return words.replace("\x1f", " & ")
+
+
+CONNECTION_SEPARATOR = "\x1f"
+
+_ATTR_CONN_RE = re.compile(r'(?<![\w-])connection="([^"]*)"')
+_ATTR_FIELD_RE = re.compile(r'(?<![\w-])field="([^"]*)"')
+_DIV_TAG_RE = re.compile(r'<div\b[^>]*>')
+
+
+def _tag_attr(tag: str, name: str) -> str | None:
+    """Return the raw value of a double-quoted attribute on one tag."""
+    match = re.search(
+        r'(?<![\w-])' + re.escape(name) + r'="([^"]*)"',
+        tag,
+    )
+    return match.group(1) if match else None
+
+
+def _open_tag(block: str) -> str:
+    """Return the opening tag of an <li> block (inclusive of '>')."""
+    end = block.find(">")
+    return block[: end + 1] if end != -1 else block
+
+
+def _split_connection_tokens(value: str | None) -> tuple[str, ...]:
+    """Split a raw connection attribute on the unit separator."""
+    if not value:
+        return ()
+    return tuple(token for token in value.split(CONNECTION_SEPARATOR) if token)
+
+
+def _explicit_connection(block: str, fallback_class: str = "") -> str:
+    """Read a field's input connection explicitly from its own markup.
+
+    The ``<li>``'s own ``connection`` attribute is authoritative. Only when
+    that attribute is missing or empty do we fall back to a descendant
+    ``div`` carrying `fallback_class` (``connection-input`` for
+    intermediate/export columns, ``connection-output`` for source
+    columns). This avoids matching unrelated deeper elements such as the
+    downstream ``connection-output`` div when the list is empty.
+    """
+    li_tag = _open_tag(block)
+    own = _ATTR_CONN_RE.search(li_tag)
+    if own and own.group(1):
+        return own.group(1)
+    if fallback_class:
+        for match in _DIV_TAG_RE.finditer(block):
+            tag = match.group(0)
+            classes = (_tag_attr(tag, "class") or "").split()
+            if fallback_class not in classes:
+                continue
+            found = _ATTR_CONN_RE.search(tag)
+            if found and found.group(1):
+                return found.group(1)
+    return own.group(1) if own else ""
+
+
+def _read_field_links(
+    section: str,
+    class_token: str,
+    name_attr: str,
+    fallback_class: str,
+) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Extract (attribute_name, field_id, connection_tokens) per field li.
+
+    Field list entries are matched by their class token and read from the
+    opening ``<li>`` tag (and, for connections, the explicit helper above),
+    never by the DOM position of a ``connection`` attribute.
+    """
+    pattern = re.compile(
+        r'<li\b[^>]*\bclass="[^"]*\b'
+        + re.escape(class_token)
+        + r'\b[^"]*"[^>]*>.*?</li>',
+        re.DOTALL,
+    )
+    links: list[tuple[str, str, tuple[str, ...]]] = []
+    for match in pattern.finditer(section):
+        block = match.group(0)
+        tag = _open_tag(block)
+        name = _tag_attr(tag, name_attr)
+        if name is None:
+            continue
+        field_match = _ATTR_FIELD_RE.search(tag)
+        field_id = field_match.group(1) if field_match else ""
+        raw_connection = _explicit_connection(block, fallback_class)
+        links.append(
+            (name, field_id, _split_connection_tokens(raw_connection))
+        )
+    return links
 
 
 def rank_rules(rules: str) -> str:
@@ -187,7 +276,6 @@ class ImportParser:
     def __init__(self):
         self.field_pattern = r'(?<=field=").+?(?=")'
         self.attr_pattern = r'(?<=data-name=").+?(?=")'
-        self.connection_pattern = r'(?<=connection=")[^"]+(?=" field=")'
         self.item_pattern = r'(?<=<li class="list-field source-field).+(?=>)'
         # Tooltips moved from data-original-title (browser-rendered DOM) to
         # title (raw server HTML). Accept both; negative lookbehind avoids
@@ -241,12 +329,15 @@ class ImportParser:
             if not attr_match:
                 continue
 
-            conn_match = re.search(
-                self.connection_pattern,
-                item,
+            # Read the connection explicitly from this field's own <li>
+            # opening tag; never scan the whole item for a later element.
+            head = item.split(">", 1)[0]
+            conn_match = _ATTR_CONN_RE.search(head)
+            connection = (
+                replace_separator(conn_match.group(1))
+                if conn_match and conn_match.group(1)
+                else " "
             )
-
-            connection = replace_separator(conn_match.group(0)) if conn_match else " "
 
             result.append(
                 (
@@ -256,6 +347,12 @@ class ImportParser:
             )
 
         return result
+
+    def read_links(self, section: str) -> list[tuple[str, str, tuple[str, ...]]]:
+        """Return (attr_name, field_id, downstream_field_ids) per source."""
+        return _read_field_links(
+            section, "source-field", "data-name", "connection-output"
+        )
 
     def read_additional(self, section: str) -> list:
         """Return [(attr_name, source_note), ...] for additional sources.
@@ -324,7 +421,6 @@ class IntermediateParser:
     def __init__(self):
         self.attr_pattern = r'(?<=search=").+?(?=")'
         self.field_pattern = r'(?<=field=").+?(?=")'
-        self.connection_pattern = r'(?<=connection=")[^"]+(?=")'
         self.rbox_pattern = r'(?<=boxes-orig=")[^"]+(?=")'
         self.pause_pattern = r'(?<=boxes-paused=").+' r'(?=" boxes-paused-orig=)'
         self.item_pattern = r'<li class="list-field intermediate-field.*?</li>'
@@ -332,10 +428,11 @@ class IntermediateParser:
     def read(self, section: str) -> list:
         """Return (attr, field, connections, rules, paused) tuples.
 
-        The connection attribute is read from whichever element carries a
-        non-empty value. In the current platform build this is the trailing
-        "connection-output output-intermediate" div; the "connection-input"
-        div leaves the attribute empty. Field is always captured so an
+        The connection attribute is read explicitly from this field's own
+        <li> opening tag; only when that attribute is missing or empty does
+        it fall back to a descendant "connection-input" div. Downstream
+        "connection-output" divs are never scanned, so an empty list cannot
+        leak another column's link. Field is always captured so an
         intermediate without a connection can still be matched by its id.
         """
         items = re.findall(
@@ -362,12 +459,8 @@ class IntermediateParser:
             )
             field_value = field_match.group(0) if field_match else " "
 
-            conn_match = re.search(
-                self.connection_pattern,
-                item,
-            )
-
-            if not conn_match:
+            raw_connection = _explicit_connection(item, "connection-input")
+            if not raw_connection:
                 result.append(
                     (
                         attr_name,
@@ -405,13 +498,19 @@ class IntermediateParser:
                 (
                     attr_name,
                     field_value,
-                    replace_separator(conn_match.group(0)),
+                    replace_separator(raw_connection),
                     rules,
                     paused,
                 )
             )
 
         return result
+
+    def read_links(self, section: str) -> list[tuple[str, str, tuple[str, ...]]]:
+        """Return (attr_name, field_id, upstream_field_ids) per intermediate."""
+        return _read_field_links(
+            section, "intermediate-field", "search", "connection-input"
+        )
 
 
 class ExportParser:
@@ -420,7 +519,6 @@ class ExportParser:
     def __init__(self):
         self.attr_pattern = r'(?<=data-name=").+?(?=")'
         self.field_pattern = r'(?<=field=").+?(?=")'
-        self.connection_pattern = r'(?<=connection=")[^"]+(?=" search=)'
         self.rbox_pattern = r'(?<=boxes-orig=")[^"]+(?=")'
         self.pause_pattern = r'(?<=boxes-paused=").+' r'(?=" boxes-paused-orig=)'
         self.item_pattern = r'<li class="list-field export-field.*?</li>'
@@ -451,10 +549,6 @@ class ExportParser:
             if not (attr_match and field_match):
                 continue
 
-            conn_match = re.search(
-                self.connection_pattern,
-                item,
-            )
             rbox_match = re.search(
                 self.rbox_pattern,
                 item,
@@ -477,7 +571,10 @@ class ExportParser:
 
             paused = pause_match.group(0).split(",") if pause_match else []
 
-            conn_value = replace_separator(conn_match.group(0)) if conn_match else " "
+            raw_connection = _explicit_connection(item, "connection-input")
+            conn_value = (
+                replace_separator(raw_connection) if raw_connection else " "
+            )
 
             result.append(
                 (
@@ -490,6 +587,12 @@ class ExportParser:
             )
 
         return result
+
+    def read_links(self, section: str) -> list[tuple[str, str, tuple[str, ...]]]:
+        """Return (attr_name, field_id, upstream_field_ids) per export."""
+        return _read_field_links(
+            section, "export-field", "data-name", "connection-input"
+        )
 
 
 class ColumnFilterBuilder:

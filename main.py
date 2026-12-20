@@ -43,6 +43,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Ignore cached HTML and re-fetch from Productsup.",
     )
     parser.add_argument(
+        "--no-site-folders",
+        action="store_true",
+        help=(
+            "Write per-channel reports directly under reports/{project}/ "
+            "instead of reports/{project}/{site}/."
+        ),
+    )
+    parser.add_argument(
         "--rulebox",
         action="store_true",
         help=(
@@ -93,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     # Import core.models early, deferring heavier modules (openpyxl,
     # requests, PySide6) until they are actually needed.
     from core.models import PipelineOptions
+    from core.settings import section
 
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -125,12 +134,18 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
+    group_by_site = (
+        False
+        if args.no_site_folders
+        else bool(section("report").get("group_by_site", True))
+    )
     opts = PipelineOptions(
         out_dir=args.out,
         refresh=args.refresh,
         rulebox_stages=tuple(stages),
         rulebox_attrs=rulebox_attrs,
         rulebox_attr_match=args.rulebox_attr_match or "exact",
+        group_by_site=group_by_site,
     )
 
     if args.ui == "gui":

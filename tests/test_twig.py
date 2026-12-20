@@ -245,6 +245,18 @@ class TwigCacheTests(unittest.TestCase):
         self.assertFalse(twig.cache_is_current(path))
         self.assertEqual(twig.load_cache(path), {})
 
+    def test_cache_lock_is_stable_when_resolve_changes(self) -> None:
+        # Windows 8.3 short paths (RUNNER~1) resolve differently before and
+        # after the parent directory exists; the lock key must not depend on
+        # Path.resolve().
+        path = twig.intermediate_cache_path(self.tmp, "104")
+        fake_a = self.tmp / "short" / path.name
+        fake_b = self.tmp / "long" / path.name
+        with mock.patch.object(Path, "resolve", side_effect=[fake_a, fake_b]):
+            first = twig._cache_lock(path)
+            second = twig._cache_lock(path)
+        self.assertIs(first, second)
+
     def test_update_cache_merges_entries(self) -> None:
         path = twig.intermediate_cache_path(self.tmp, "100")
         twig.update_cache(path, {("intermediate", "A"): ["one"]})

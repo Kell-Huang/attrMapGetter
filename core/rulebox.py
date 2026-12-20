@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import os
 import re
 import threading
 import time
@@ -1125,13 +1126,38 @@ def save_cache(path: Path, data: dict[str, list[RuleBox]]) -> None:
         payload[attr] = [box.to_dict() for box in boxes]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
-        )
-        tmp.replace(path)
+        tmp = _tmp_path(path)
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
     except OSError as exc:
         print(f"[WARN] cannot write rulebox cache {path}: {exc}")
+
+
+def _tmp_path(path: Path) -> Path:
+    """Unique temporary sibling so concurrent writers never share a .tmp."""
+    return path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+
+
+def _path_key(path: Path) -> str:
+    """Stable lock/cache key for a path.
+
+    Deliberately avoids ``Path.resolve()``: on Windows a path under an 8.3
+    short name (e.g. ``RUNNER~1``) resolves differently before and after
+    its parent directory exists, so one cache file could get two locks.
+    """
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
 
 
 _cache_locks_guard = threading.Lock()
@@ -1139,7 +1165,7 @@ _cache_locks: dict[str, threading.Lock] = {}
 
 
 def _cache_lock(path: Path) -> threading.Lock:
-    key = str(path.resolve())
+    key = _path_key(path)
     with _cache_locks_guard:
         lock = _cache_locks.get(key)
         if lock is None:
@@ -1198,10 +1224,7 @@ _apply_lock = threading.Lock()
 
 
 def _negative_path_key(path: Path) -> str:
-    try:
-        return str(path.resolve())
-    except OSError:
-        return str(path)
+    return _path_key(path)
 
 
 def _negative_sidecar(path: Path) -> Path:
@@ -1249,12 +1272,19 @@ def _negative_write_disk(
     }
     try:
         sidecar.parent.mkdir(parents=True, exist_ok=True)
-        tmp = sidecar.with_name(f"{sidecar.name}.tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=1),
-            encoding="utf-8",
-        )
-        tmp.replace(sidecar)
+        tmp = _tmp_path(sidecar)
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            tmp.replace(sidecar)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
     except OSError as exc:
         print(f"[WARN] cannot write rulebox empty cache {sidecar}: {exc}")
 

@@ -625,6 +625,23 @@ class RuleBoxCacheTests(unittest.TestCase):
         loaded = rulebox.load_cache(path)
         self.assertEqual(set(loaded), {"New"})
 
+    def test_cache_lock_is_stable_when_resolve_changes(self) -> None:
+        # Windows 8.3 short paths (RUNNER~1) resolve differently before and
+        # after the parent directory exists; the lock key must not depend on
+        # Path.resolve().
+        path = self.tmp / "intermediate" / "site_104.json"
+        fake_a = self.tmp / "short" / path.name
+        fake_b = self.tmp / "long" / path.name
+        with mock.patch.object(Path, "resolve", side_effect=[fake_a, fake_b]):
+            first = rulebox._cache_lock(path)
+            second = rulebox._cache_lock(path)
+        self.assertIs(first, second)
+        with mock.patch.object(Path, "resolve", side_effect=[fake_a, fake_b]):
+            self.assertEqual(
+                rulebox._negative_path_key(path),
+                rulebox._negative_path_key(path),
+            )
+
     def test_update_cache_concurrent_writers_do_not_lose_updates(self) -> None:
         path = self.tmp / "intermediate" / "site_102.json"
         barrier = threading.Barrier(8)

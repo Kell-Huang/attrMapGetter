@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import html as htmllib
 import json
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -309,11 +310,21 @@ def save_cache(path: Path, data: dict[tuple[str, str], list[str]]) -> None:
     payload.update(grouped)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
-        tmp.replace(path)
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
     except OSError as exc:
         print(f"[WARN] cannot write twig cache {path}: {exc}")
 
@@ -323,7 +334,10 @@ _cache_locks: dict[str, threading.Lock] = {}
 
 
 def _cache_lock(path: Path) -> threading.Lock:
-    key = str(path.resolve())
+    # Avoid Path.resolve(): on Windows 8.3 short paths (e.g. RUNNER~1)
+    # resolve differently before/after the parent directory exists, which
+    # would split one cache file across two locks.
+    key = os.path.normcase(os.path.abspath(os.fspath(path)))
     with _cache_locks_guard:
         lock = _cache_locks.get(key)
         if lock is None:

@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html data-version="24.9.7">
+<head>
+  <meta charset="UTF-8">
+  <title>Rulebox focus fixture (desensitized)</title>
+  <script>
+    window.pageConfig = { "marker": "not a rulebox list" };
+  </script>
+</head>
+<body>
+  <div class="container-slim">
+    <li class="dataflow-column-title">
+      <label data-i18n-key="Source Column"></label>source_attr
+    </li>
+
+    <ul id="dataflow-ul-input" class="connected-sortable connected-sortable-input">
+      <li box="301" class="box" data-pid="p301" data-title="set value if contains"
+          tags="assign,replace" groups="groupA,groupB">
+        <div class="title-bar">
+          <span class="title">
+            <span data-i18n-key="Set Value if Contains"></span>
+            <i data-original-title="Sets a value when text matches"></i>
+          </span>
+        </div>
+        <div class="form">
+          <table>
+            <tr>
+              <td>Pattern:</td>
+              <td><input type="text" name="pattern" value="demo"></td>
+            </tr>
+          </table>
+        </div>
+      </li>
+    </ul>
+    <li class="dataflow-column-title">
+      <label data-i18n-key="Intermediate Column"></label>Intermediate &amp; Attr
+    </li>
+
+    <ul id="dataflow-ul-output" class="connected-sortable connected-sortable-output">
+      <li box="201" class="box" data-pid="p201" data-title="append column"
+          tags="append,add" groups="g1,g2">
+        <div class="options options-style hide">
+          <ul class="options-buttons">
+            <li>
+              <button class="btn btn-xs js-btn-duplicate-box" title="Duplicate this box">
+                <i class="fal fa-clone"></i>
+              </button>
+            </li>
+            <li>
+              <button class="btn btn-xs js-btn-pause" title="Pause this box">
+                <i class="fal fa-pause-circle"></i>
+              </button>
+            </li>
+          </ul>
+        </div>
+        <div class="title-bar">
+          <span class="title">
+            <span data-i18n-key="Append Column"></span>
+            <i data-original-title="Append &lt;br&gt; and <strong>bold</strong>"></i>
+          </span>
+          <i class="icon" data-original-title="ICON TIP OUTSIDE TITLE?"></i>
+        </div>
+        <div class="segments-container">
+          <span class="segment" data-segment-id="7">Wholesale</span>
+          <span class="segment" data-segment-id="8">Retail</span>
+        </div>
+        <div class="box-scheduling-container">
+          <input class="box-scheduling" type="radio" value="define_dates" checked="checked">
+          <i>Europe/Amsterdam</i>
+          <div class="box-scheduling-dates">
+            <input value="2026-01-01">
+          </div>
+        </div>
+        <div class="form">
+          <table>
+            <tr>
+              <td>Mode:</td>
+              <td>
+                <select name="mode" set="1">
+                  <option value="0">First</option>
+                  <option value="1">Text After</option>
+                </select>
+              </td>
+            </tr>
+            <tr>
+              <td>Flag:</td>
+              <td><input type="checkbox" name="flag" checked></td>
+            </tr>
+            <tr>
+              <td>Template:</td>
+              <td><textarea name="template"><span>{{ value }}</span></textarea></td>
+            </tr>
+            <tr>
+              <td>Value:</td>
+              <td><input type="text" name="value" value="=SUM(1)"></td>
+            </tr>
+          </table>
+        </div>
+      </li>
+
+      <li box="202" class="box box-paused" data-pid="p202" data-title="paused box"
+          tags="schedule" groups=",,">
+        <div class="title-bar">
+          <span class="title">
+            <span data-i18n-key="Paused Box"></span>
+          </span>
+        </div>
+        <div class="help-text" data-i18n-key="Fallback &amp; help"></div>
+        <div class="box-scheduling-container">
+          <input class="box-scheduling" type="radio" value="define_range" checked="checked">
+          <i>UTC</i>
+          <input name="box-scheduling-range-start" value="2026-01-01">
+          <input name="box-scheduling-range-end" value="2026-02-01">
+          <button data-weekday="mon" class="active">Mon</button>
+          <button data-weekday="tue">Tue</button>
+        </div>
+        <div class="form">
+          <table>
+            <tr>
+              <td>Mode:</td>
+              <td>
+                <select name="mode">
+                  <option value="keep" selected="selected">Keep</option>
+                  <option value="drop">Drop</option>
+                </select>
+              </td>
+            </tr>
+          </table>
+        </div>
+      </li>
+
+      <li class="box" data-pid="p203" data-title="missing box id">
+        <div class="title-bar"><span class="title"><span data-i18n-key="Ignored"></span></span></div>
+      </li>
+    </ul>
+    <li class="dataflow-column-title">
+      <label data-i18n-key="Export Column"></label>Exported &amp; Attr
+    </li>
+
+    <ul id="unrelated-ul">
+      <li box="999" class="box" data-title="not a rulebox list">
+        <div class="title-bar"><span class="title"><span data-i18n-key="Ignored"></span></span></div>
+      </li>
+    </ul>
+
+    <template id="box-9999">
+      <li box="9999" class="box" data-pid="p9999" data-title="template default">
+        <div class="title-bar">
+          <span class="title"><span data-i18n-key="Template Default"></span></span>
+        </div>
+        <template id="box-nested">
+          <li box="8888" class="box" data-title="nested template"></li>
+        </template>
+      </li>
+    </template>
+  </div>
+</body>
+</html>

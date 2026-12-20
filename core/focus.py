@@ -14,9 +14,12 @@ Speed without bursting:
       connections warm across channels (a fresh TLS connection to Productsup
       costs several seconds, while reusing one is ~2s per page).
     * A process-wide RequestGate randomizes spacing between request starts
-      within ``focus_min_interval``..``focus_max_interval`` and inserts a
-      random cooldown after every batch of requests, avoiding a fixed
-      cadence or burst even with several workers.
+      within ``focus_min_interval``..``focus_max_interval``, inserts a
+      random cooldown after every batch of requests and optionally caps
+      starts over a rolling minute (``focus_max_requests_per_minute``),
+      avoiding a fixed cadence or burst even with several workers.
+    * Requests stream back as they complete (:func:`iter_requests`) so
+      callers can parse and drop large pages immediately.
     * 429 / 503 responses honour Retry-After and block every worker for the
       cooldown, so the server's rate limiter is respected.
 """
@@ -28,9 +31,15 @@ import random
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ThreadPoolExecutor,
+    wait,
+)
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Iterator
 from urllib.parse import quote
 
 import requests
@@ -70,6 +79,9 @@ BATCH_PAUSE_MIN = float(_http.get("focus_batch_pause_min", 5.0))
 BATCH_PAUSE_MAX = max(
     BATCH_PAUSE_MIN, float(_http.get("focus_batch_pause_max", 15.0))
 )
+MAX_REQUESTS_PER_MINUTE = max(
+    0.0, float(_http.get("focus_max_requests_per_minute", 0) or 0)
+)
 REQUEST_TIMEOUT = float(_http["request_timeout"])
 MAX_RETRIES = int(_http["focus_max_retries"])
 RETRY_BACKOFF = float(_retry["backoff"])
@@ -99,6 +111,15 @@ class FocusTarget:
     @property
     def key(self) -> tuple[str, str]:
         return (self.stage, self.attr)
+
+
+@dataclass(frozen=True)
+class FocusRequest:
+    """One focus page fetch bound to a concrete (site, channel) context."""
+
+    target: FocusTarget
+    site_id: str
+    channel_id: str
 
 
 @dataclass
@@ -225,8 +246,10 @@ class RequestGate:
     ``acquire`` spaces request starts across every worker by a random
     interval in [``min_interval``, ``max_interval``]. After every
     ``batch_every`` acquisitions it pauses all workers for a random
-    ``batch_pause_min``..``batch_pause_max`` cooldown. ``block`` pauses all
-    workers until a retry/Retry-After cooldown passes.
+    ``batch_pause_min``..``batch_pause_max`` cooldown. When
+    ``max_per_minute`` is positive, at most that many starts are allowed
+    within any rolling 60 seconds. ``block`` pauses all workers until a
+    retry/Retry-After cooldown passes.
     """
 
     def __init__(
@@ -237,6 +260,7 @@ class RequestGate:
         batch_every: int = 0,
         batch_pause_min: float = 0.0,
         batch_pause_max: float = 0.0,
+        max_per_minute: float = 0.0,
         rng: object | None = None,
     ) -> None:
         self._min_interval = max(0.0, float(min_interval))
@@ -245,10 +269,12 @@ class RequestGate:
         self._batch_every = max(0, int(batch_every))
         self._batch_pause_min = max(0.0, float(batch_pause_min))
         self._batch_pause_max = max(self._batch_pause_min, float(batch_pause_max))
+        self._max_per_minute = max(0.0, float(max_per_minute))
         self._rng = rng or random
         self._acquired = 0
         self._next_start = 0.0
         self._blocked_until = 0.0
+        self._recent: deque[float] = deque()
         self._cond = threading.Condition()
 
     @property
@@ -267,6 +293,18 @@ class RequestGate:
             )
         return self._batch_pause_min
 
+    def _rpm_ready_at(self, now: float) -> float:
+        """Earliest start time allowed by the rolling one-minute window."""
+        if self._max_per_minute <= 0:
+            return 0.0
+        cutoff = now - 60.0
+        recent = self._recent
+        while recent and recent[0] <= cutoff:
+            recent.popleft()
+        if len(recent) < self._max_per_minute:
+            return 0.0
+        return recent[0] + 60.0
+
     def acquire(self, cancel_event: threading.Event | None = None) -> bool:
         """Wait for a request slot; returns False when cancelled."""
         while True:
@@ -274,9 +312,15 @@ class RequestGate:
                 return False
             with self._cond:
                 now = time.monotonic()
-                ready_at = max(self._next_start, self._blocked_until)
+                ready_at = max(
+                    self._next_start,
+                    self._blocked_until,
+                    self._rpm_ready_at(now),
+                )
                 if now >= ready_at:
                     self._next_start = now + self._sample_interval()
+                    if self._max_per_minute > 0:
+                        self._recent.append(now)
                     if self._batch_every:
                         self._acquired += 1
                         if self._acquired >= self._batch_every:
@@ -307,6 +351,7 @@ GATE = RequestGate(
     batch_every=BATCH_PAUSE_EVERY,
     batch_pause_min=BATCH_PAUSE_MIN,
     batch_pause_max=BATCH_PAUSE_MAX,
+    max_per_minute=MAX_REQUESTS_PER_MINUTE,
 )
 
 
@@ -482,6 +527,160 @@ def _fetch_one(
     return FocusPage(target, error=last_error or "unknown error")
 
 
+def iter_requests(
+    requests: list[FocusRequest],
+    auth_file: Path,
+    *,
+    workers: int = WORKERS,
+    timeout: float = REQUEST_TIMEOUT,
+    retries: int = MAX_RETRIES,
+    gate: RequestGate | None = None,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> Iterator[tuple[int, FocusRequest, FocusPage]]:
+    """
+    Fetch focus pages for heterogeneous (site, channel, target) requests and
+    yield ``(index, request, page)`` in completion order.
+
+    Setup problems (missing / unreadable auth file) raise FocusError; per-page
+    failures are reported in FocusPage.error. ``on_progress(done, total)`` is
+    called before each yielded page. Concurrency is bounded globally by the
+    persistent session pool and the shared RequestGate. Consumers must close
+    the generator (or break out of the loop) to cancel requests that have not
+    started yet.
+    """
+    if not requests:
+        return
+
+    factory = SessionFactory(auth_file)
+    gate = gate or GATE
+    total = len(requests)
+    worker_count = max(1, min(int(workers), total))
+    session_pool = _get_session_pool(auth_file, factory, worker_count)
+
+    def run(index: int) -> FocusPage:
+        request = requests[index]
+        session = session_pool.borrow(cancel_event)
+        if session is None:
+            return FocusPage(request.target, error="cancelled")
+        try:
+            return _fetch_one(
+                session,
+                request.target,
+                request.site_id,
+                request.channel_id,
+                gate=gate,
+                timeout=timeout,
+                retries=retries,
+                cancel_event=cancel_event,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return FocusPage(
+                request.target,
+                error=f"fetch crashed: {type(exc).__name__}: {exc}",
+            )
+        finally:
+            session_pool.release(session)
+
+    pool = ThreadPoolExecutor(max_workers=worker_count)
+    # Only a small window of futures is kept in flight: a finished FocusPage
+    # (and its multi-megabyte HTML string) is dropped as soon as it is
+    # yielded, and a slow consumer cannot let the whole batch pile up in
+    # memory. The window has enough spare slots for workers to stay busy.
+    max_in_flight = max(2, worker_count * 2)
+    next_index = 0
+    index_by_future: dict[object, int] = {}
+    pending: set[object] = set()
+
+    def submit_next() -> None:
+        nonlocal next_index
+        if next_index >= total:
+            return
+        future = pool.submit(run, next_index)
+        index_by_future[future] = next_index
+        pending.add(future)
+        next_index += 1
+
+    try:
+        while next_index < total and len(index_by_future) < max_in_flight:
+            submit_next()
+        done = 0
+        while pending:
+            completed, pending = wait(
+                pending, return_when=FIRST_COMPLETED
+            )
+            while completed:
+                future = completed.pop()
+                index = index_by_future.pop(future)
+                request = requests[index]
+                try:
+                    page = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    page = FocusPage(
+                        request.target,
+                        error=f"fetch crashed: {type(exc).__name__}: {exc}",
+                    )
+                # Refill the window before yielding so workers keep fetching
+                # while the caller parses the page just handed to it.
+                submit_next()
+                done += 1
+                if on_progress is not None:
+                    try:
+                        on_progress(done, total)
+                    except Exception:  # noqa: BLE001
+                        pass
+                yield index, request, page
+                # Drop the consumed page before waiting on the next one so
+                # only the page currently in the caller's hands is retained.
+                page = None  # type: ignore[assignment]
+                future = None  # type: ignore[assignment]
+    finally:
+        for future in list(index_by_future):
+            future.cancel()
+        index_by_future.clear()
+        pending.clear()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def fetch_requests(
+    requests: list[FocusRequest],
+    auth_file: Path,
+    *,
+    workers: int = WORKERS,
+    timeout: float = REQUEST_TIMEOUT,
+    retries: int = MAX_RETRIES,
+    gate: RequestGate | None = None,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> list[FocusPage]:
+    """
+    Fetch focus pages for heterogeneous (site, channel, target) requests.
+
+    Returns one FocusPage per request, in the same order. Thin collector over
+    :func:`iter_requests` kept for callers that want the whole list (Twig).
+    """
+    if not requests:
+        return []
+    results: list[FocusPage | None] = [None] * len(requests)
+    for index, _request, page in iter_requests(
+        requests,
+        auth_file,
+        workers=workers,
+        timeout=timeout,
+        retries=retries,
+        gate=gate,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+    ):
+        results[index] = page
+    return [
+        page
+        if page is not None
+        else FocusPage(requests[i].target, error="internal: no fetch outcome")
+        for i, page in enumerate(results)
+    ]
+
+
 def fetch_pages(
     targets: list[FocusTarget],
     site_id: str,
@@ -493,60 +692,26 @@ def fetch_pages(
     retries: int = MAX_RETRIES,
     gate: RequestGate | None = None,
     cancel_event: threading.Event | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> list[FocusPage]:
     """
-    Fetch focus pages for `targets` with a bounded thread pool.
+    Fetch focus pages for ``targets`` under one (site, channel) context.
 
-    Returns one FocusPage per target, in the same order. Setup problems
-    (missing / unreadable auth file) raise FocusError; per-page failures are
-    reported in FocusPage.error.
-
-    Concurrency is bounded globally by the persistent session pool (sized to
-    the largest `workers` requested) and by the shared RequestGate, so
-    multiple channels / callers cannot exceed the configured politeness.
+    Returns one FocusPage per target, in the same order. See
+    :func:`fetch_requests` for pacing/progress details.
     """
     if not targets:
         return []
-
-    factory = SessionFactory(auth_file)
-    gate = gate or GATE
-    worker_count = max(1, min(int(workers), len(targets)))
-    session_pool = _get_session_pool(auth_file, factory, worker_count)
-    results: list[FocusPage | None] = [None] * len(targets)
-
-    def run(index: int) -> None:
-        session = session_pool.borrow(cancel_event)
-        if session is None:
-            results[index] = FocusPage(targets[index], error="cancelled")
-            return
-        try:
-            results[index] = _fetch_one(
-                session,
-                targets[index],
-                site_id,
-                channel_id,
-                gate=gate,
-                timeout=timeout,
-                retries=retries,
-                cancel_event=cancel_event,
-            )
-        finally:
-            session_pool.release(session)
-
-    with ThreadPoolExecutor(max_workers=worker_count) as pool:
-        futures = [pool.submit(run, i) for i in range(len(targets))]
-        for idx, future in enumerate(futures):
-            try:
-                future.result()
-            except Exception as exc:  # noqa: BLE001
-                results[idx] = FocusPage(
-                    targets[idx],
-                    error=f"fetch crashed: {type(exc).__name__}: {exc}",
-                )
-
-    return [
-        page
-        if page is not None
-        else FocusPage(targets[i], error="internal: no fetch outcome")
-        for i, page in enumerate(results)
+    requests = [
+        FocusRequest(target, site_id, channel_id) for target in targets
     ]
+    return fetch_requests(
+        requests,
+        auth_file,
+        workers=workers,
+        timeout=timeout,
+        retries=retries,
+        gate=gate,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+    )

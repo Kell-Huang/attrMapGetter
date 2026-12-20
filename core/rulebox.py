@@ -20,6 +20,7 @@ import html as html_lib
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -31,6 +32,11 @@ from .models import ChannelResult, PipelineOptions
 
 PLACEHOLDER = "[Column not defined]"
 
+
+def _attr_cache_key(attr: str) -> str:
+    """Case-insensitive key for intermediate cache, pending and empty caches."""
+    return str(attr or "").strip().lower()
+
 # Bump when RuleBox gains fields that existing cached JSON does not carry;
 # old cache files are treated as missing and re-fetched automatically.
 # v3: description extraction now preserves literal escaped angle brackets
@@ -38,9 +44,13 @@ PLACEHOLDER = "[Column not defined]"
 CACHE_VERSION = 3
 CACHE_VERSION_KEY = "__version__"
 
+# Empty intermediate focus pages (no rulebox containers) are remembered for a
+# while so later feeds / runs do not retry the same page. Entries are kept in
+# memory and persisted next to the site cache as site_{site}.empty.json.
+NEGATIVE_CACHE_TTL_SECONDS = 86400.0
+_NEGATIVE_CACHE_VERSION = 1
 # Applied rulebox metadata ---------------------------------------------------
 
-_PAUSED_TOKENS = frozenset({"paused", "disabled", "box-paused", "box-disabled"})
 _VOID_TAGS = frozenset(
     {
         "area",
@@ -60,29 +70,69 @@ _VOID_TAGS = frozenset(
     }
 )
 
+
+class _Selectors:
+    """Frontend DOM contracts used by the focus-page parser.
+
+    Keep ids, class names and data/input attribute names in this single
+    place so frontend markup changes only require updating one table.
+    """
+
+    ID_INPUT = "dataflow-ul-input"
+    ID_OUTPUT = "dataflow-ul-output"
+    STAGE_LISTS = (
+        (ID_INPUT, STAGE_INTERMEDIATE),
+        (ID_OUTPUT, STAGE_EXPORT),
+    )
+    RULEBOX_LIST_IDS = frozenset({ID_INPUT, ID_OUTPUT})
+
+    CLASS_COLUMN_TITLE = "dataflow-column-title"
+    CLASS_BOX = "box"
+    CLASS_TITLE_BAR = "title-bar"
+    CLASS_TITLE = "title"
+    CLASS_FORM = "form"
+    CLASS_SEGMENTS_CONTAINER = "segments-container"
+    CLASS_SEGMENT = "segment"
+    CLASS_SCHEDULING_CONTAINER = "box-scheduling-container"
+    CLASS_SCHEDULING = "box-scheduling"
+    CLASS_SCHEDULING_DATES = "box-scheduling-dates"
+    CLASS_HELP_TEXT = "help-text"
+
+    ATTR_BOX = "box"
+    ATTR_PID = "data-pid"
+    ATTR_TITLE = "data-title"
+    ATTR_TAGS = "tags"
+    ATTR_GROUPS = "groups"
+    ATTR_I18N_KEY = "data-i18n-key"
+    ATTR_SEGMENT_ID = "data-segment-id"
+    ATTR_ORIGINAL_TITLE = "data-original-title"
+    ATTR_WEEKDAY = "data-weekday"
+
+    NAME_SCHEDULE_RANGE_START = "box-scheduling-range-start"
+    NAME_SCHEDULE_RANGE_END = "box-scheduling-range-end"
+    SCHEDULE_ALWAYS = "always_execute"
+    SCHEDULE_DATES = "define_dates"
+    SCHEDULE_RANGE = "define_range"
+    ACTIVE_WEEKDAY_CLASSES = ("active", "btn-primary", "selected")
+
+    PAUSED_TOKENS = frozenset(
+        {"paused", "disabled", "box-paused", "box-disabled"}
+    )
+
+
+# Text-level regexes only. DOM structure is handled by _TreeBuilder; the
+# single raw-attribute regex is used to keep the pre-unescape tooltip text.
 _TEXTAREA_RE = re.compile(
     r'(<textarea\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>)(.*?)(</textarea\s*>)',
     re.DOTALL | re.IGNORECASE,
 )
-_TITLE_LI_RE = re.compile(
-    r'<li\b[^>]*\bclass="[^"]*\bdataflow-column-title\b[^"]*"[^>]*>(.*?)</li\s*>',
-    re.DOTALL | re.IGNORECASE,
-)
-_LABEL_RE = re.compile(r"<label\b([^>]*)>(.*?)</label\s*>", re.DOTALL | re.IGNORECASE)
 _ATTR_RE = re.compile(
     r'([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*([\'"])(.*?)\2', re.DOTALL
 )
 _TAG_RE = re.compile(r"<[^>]+>")
-_TITLE_BAR_OPEN_RE = re.compile(
-    r'<div\b[^>]*\bclass="[^"]*\btitle-bar\b[^"]*"[^>]*>', re.IGNORECASE
+_TEMPLATE_TAG_RE = re.compile(
+    r"<template\b[^>]*>|</template\s*>", re.IGNORECASE
 )
-_FORM_OPEN_RE = re.compile(
-    r'<div\b[^>]*\bclass="[^"]*\bform\b[^"]*"[^>]*>', re.IGNORECASE
-)
-_TOOLTIP_RAW_RE = re.compile(r'data-original-title="([^"]*)"', re.IGNORECASE)
-_UL_OPEN_RE = re.compile(r'<ul\b[^>]*\bid="(?P<id>[^"]+)"[^>]*>', re.IGNORECASE)
-_UL_TAG_RE = re.compile(r"<ul\b|</ul\s*>", re.IGNORECASE)
-_LI_TAG_RE = re.compile(r"<li\b[^>]*>|</li\s*>", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -190,12 +240,13 @@ class RuleBox:
 # ---------------------------------------------------------------------------
 
 
-def _parse_attrs(text: str) -> dict[str, str]:
+def _parse_raw_attrs(text: str) -> dict[str, str]:
+    """Attribute values exactly as written (still entity-escaped)."""
     out: dict[str, str] = {}
     for m in _ATTR_RE.finditer(text):
         key = m.group(1).lower()
         if key not in out:
-            out[key] = html_lib.unescape(m.group(3))
+            out[key] = m.group(3)
     return out
 
 
@@ -203,12 +254,8 @@ def _norm_text(value: str) -> str:
     return re.sub(r"\s+", " ", value or "").strip()
 
 
-def _text_only(fragment: str) -> str:
-    return _norm_text(html_lib.unescape(_TAG_RE.sub(" ", fragment)))
-
-
 class _Node:
-    __slots__ = ("tag", "attrs", "children", "parent", "text")
+    __slots__ = ("tag", "attrs", "children", "parent", "text", "raw_attrs")
 
     def __init__(
         self,
@@ -222,6 +269,9 @@ class _Node:
         self.children: list[_Node] = []
         self.parent = parent
         self.text = text
+        # Populated only for elements carrying the tooltip attribute so the
+        # parser can preserve escaped angle brackets from the raw markup.
+        self.raw_attrs: dict[str, str] | None = None
 
     def classes(self) -> list[str]:
         return (self.attrs.get("class") or "").split()
@@ -238,35 +288,79 @@ class _Node:
 
 
 class _TreeBuilder(HTMLParser):
+    """Build a DOM containing only rulebox lists and column-title rows.
+
+    Focus pages carry a lot of surrounding chrome and rulebox library
+    markup that the parser never reads. Retaining only the target ``<ul>``
+    subtrees and column-title ``<li>`` rows (in document order) gives
+    ``parse_focus_page`` / ``diagnose_focus_page`` the same view while
+    avoiding node objects for the rest of the page.
+    """
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.root = _Node("#root")
-        self.stack: list[_Node] = [self.root]
+        self.stack: list[_Node] = []
+
+    @staticmethod
+    def _is_capture_root(
+        tag: str, attrs: list[tuple[str, str | None]]
+    ) -> bool:
+        if tag == "ul":
+            for key, value in attrs:
+                if (
+                    key == "id"
+                    and value in _Selectors.RULEBOX_LIST_IDS
+                ):
+                    return True
+        elif tag == "li":
+            for key, value in attrs:
+                if (
+                    key == "class"
+                    and _Selectors.CLASS_COLUMN_TITLE
+                    in (value or "").split()
+                ):
+                    return True
+        return False
+
+    def _make_node(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> _Node:
+        a = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        parent = self.stack[-1] if self.stack else self.root
+        node = _Node(tag, a, parent)
+        if _Selectors.ATTR_ORIGINAL_TITLE in a:
+            node.raw_attrs = _parse_raw_attrs(self.get_starttag_text() or "")
+        parent.children.append(node)
+        return node
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        a = {k.lower(): (v if v is not None else "") for k, v in attrs}
-        node = _Node(tag, a, self.stack[-1])
-        self.stack[-1].children.append(node)
+        if not self.stack and not self._is_capture_root(tag, attrs):
+            return
+        node = self._make_node(tag, attrs)
         if tag not in _VOID_TAGS:
             self.stack.append(node)
 
     def handle_startendtag(
         self, tag: str, attrs: list[tuple[str, str | None]]
     ) -> None:
-        a = {k.lower(): (v if v is not None else "") for k, v in attrs}
-        node = _Node(tag, a, self.stack[-1])
-        self.stack[-1].children.append(node)
+        if not self.stack and not self._is_capture_root(tag, attrs):
+            return
+        self._make_node(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in _VOID_TAGS:
+        if tag in _VOID_TAGS or not self.stack:
             return
-        for i in range(len(self.stack) - 1, 0, -1):
+        for i in range(len(self.stack) - 1, -1, -1):
             if self.stack[i].tag == tag:
                 del self.stack[i:]
                 return
 
     def handle_data(self, data: str) -> None:
-        self.stack[-1].children.append(_Node("#text", parent=self.stack[-1], text=data))
+        if not self.stack:
+            return
+        parent = self.stack[-1]
+        parent.children.append(_Node("#text", parent=parent, text=data))
 
 
 def _escape_textareas(html_text: str) -> str:
@@ -279,9 +373,57 @@ def _escape_textareas(html_text: str) -> str:
     return _TEXTAREA_RE.sub(repl, html_text)
 
 
-def _parse_fragment(fragment: str) -> _Node:
+def _strip_template_blocks(html_text: str) -> str:
+    """Drop <template> definition blocks (never applied rulebox cards).
+
+    Focus pages embed every unapplied rulebox template at the end of the
+    document; skipping them avoids parsing hundreds of KB that the sidebar
+    parser never uses. Nested templates are handled by depth counting.
+    """
+    out: list[str] = []
+    last = 0
+    depth = 0
+    block_start = 0
+    for match in _TEMPLATE_TAG_RE.finditer(html_text):
+        token = match.group(0)
+        if token.startswith("</"):
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0:
+                out.append(html_text[last:block_start])
+                last = match.end()
+        else:
+            if depth == 0:
+                block_start = match.start()
+            depth += 1
+    if depth > 0:
+        out.append(html_text[last:block_start])
+        last = len(html_text)
+    out.append(html_text[last:])
+    return "".join(out)
+
+
+def _parse_document(html_text: str) -> _Node:
+    text = html_text or ""
+    # Fast path for error/empty pages: the parser below only keeps these
+    # marker elements, so a page without any of them yields an empty tree.
+    if not text or not any(
+        marker in text
+        for marker in (
+            _Selectors.ID_INPUT,
+            _Selectors.ID_OUTPUT,
+            _Selectors.CLASS_COLUMN_TITLE,
+        )
+    ):
+        return _Node("#root")
     builder = _TreeBuilder()
-    builder.feed(_escape_textareas(fragment))
+    # Escape textarea bodies first so markup-looking template text inside a
+    # rulebox textarea is not mistaken for a <template> definition block.
+    cleaned = _strip_template_blocks(
+        _escape_textareas(text)
+    )
+    builder.feed(cleaned)
     builder.close()
     return builder.root
 
@@ -291,89 +433,91 @@ def _parse_fragment(fragment: str) -> _Node:
 # ---------------------------------------------------------------------------
 
 
-def _extract_uls(html_text: str, ul_id: str) -> list[tuple[int, str]]:
-    """Return (start offset, outer HTML) for every <ul id=...> occurrence."""
-    out: list[tuple[int, str]] = []
-    for match in _UL_OPEN_RE.finditer(html_text):
-        if match.group("id") != ul_id:
-            continue
-        start = match.start()
-        if out and start < out[-1][0] + len(out[-1][1]):
-            continue
-        depth = 0
-        end = len(html_text)
-        for tag in _UL_TAG_RE.finditer(html_text, start):
-            if tag.group(0).startswith("</"):
-                depth -= 1
-                if depth == 0:
-                    end = tag.end()
-                    break
+def _top_level_lis(ul: _Node) -> list[_Node]:
+    """Direct rulebox card <li> nodes inside a list container (DOM order)."""
+    out: list[_Node] = []
+
+    def walk(node: _Node, inside_li: bool) -> None:
+        for child in node.children:
+            if child.tag == "#text":
+                continue
+            if child.tag == "li":
+                if not inside_li:
+                    out.append(child)
+                walk(child, True)
             else:
-                depth += 1
-        out.append((start, html_text[start:end]))
+                walk(child, inside_li)
+
+    walk(ul, False)
     return out
 
 
-def _extract_ul(html_text: str, ul_id: str) -> tuple[int, str] | None:
-    """Return (start offset, outer HTML) of the first <ul id=...>."""
-    found = _extract_uls(html_text, ul_id)
-    return found[0] if found else None
+def _diagnostic_hint_from_root(root: _Node) -> str:
+    issues = _diagnose_root(root)
+    return f" ({'; '.join(issues)})" if issues else ""
 
 
-def _has_rulebox_list(html_text: str) -> bool:
-    """True when the page contains at least one rulebox list container."""
-    return (
-        'id="dataflow-ul-input"' in html_text
-        or 'id="dataflow-ul-output"' in html_text
+def _is_box_node(li: _Node) -> bool:
+    return _Selectors.CLASS_BOX in li.classes() and bool(
+        (li.attrs.get(_Selectors.ATTR_BOX) or "").strip()
     )
 
 
-def _top_level_lis(ul_html: str) -> list[str]:
-    out: list[str] = []
-    depth = 0
-    start: int | None = None
-    for m in _LI_TAG_RE.finditer(ul_html):
-        token = m.group(0)
-        if token.startswith("</"):
-            if depth > 0:
-                depth -= 1
-                if depth == 0 and start is not None:
-                    out.append(ul_html[start : m.end()])
-                    start = None
-        else:
-            if depth == 0:
-                start = m.start()
-            depth += 1
-    return out
+def _text_excluding(node: _Node, skip: _Node | None) -> str:
+    parts: list[str] = []
+
+    def walk(current: _Node) -> None:
+        if current is skip:
+            return
+        if current.tag == "#text":
+            parts.append(current.text)
+            return
+        for child in current.children:
+            walk(child)
+
+    walk(node)
+    return _norm_text(" ".join(parts))
 
 
-def _is_box_li(li_html: str) -> bool:
-    end = li_html.find(">")
-    if end < 0:
-        return False
-    attrs = _parse_attrs(li_html[: end + 1])
-    return "box" in attrs.get("class", "").split() and bool(attrs.get("box", "").strip())
+def _column_title_info(node: _Node) -> dict[str, str]:
+    label = next((n for n in node.iter() if n.tag == "label"), None)
+    key = ""
+    if label is not None:
+        key = (label.attrs.get(_Selectors.ATTR_I18N_KEY) or "").strip()
+    return {"key": key, "name": _text_excluding(node, label)}
 
 
-def _parse_column_titles(html_text: str) -> list[dict]:
-    titles: list[dict] = []
-    for m in _TITLE_LI_RE.finditer(html_text):
-        inner = m.group(1)
-        label_key = ""
-        rest = inner
-        lm = _LABEL_RE.search(inner)
-        if lm:
-            label_attrs = _parse_attrs(lm.group(1))
-            label_key = (label_attrs.get("data-i18n-key") or "").strip()
-            rest = inner[: lm.start()] + inner[lm.end() :]
-        titles.append(
-            {
-                "pos": m.start(),
-                "key": label_key,
-                "name": _text_only(rest),
-            }
+def diagnose_focus_page(html_text: str) -> list[str]:
+    """Describe structural reasons a focus page yields no usable ruleboxes."""
+    return _diagnose_root(_parse_document(html_text))
+
+
+def _diagnose_root(root: _Node) -> list[str]:
+    nodes = list(root.iter())
+    issues: list[str] = []
+    wanted_ids = {_Selectors.ID_INPUT, _Selectors.ID_OUTPUT}
+    lists = [
+        n
+        for n in nodes
+        if n.tag == "ul" and (n.attrs.get("id") or "") in wanted_ids
+    ]
+    if not lists:
+        issues.append(
+            f"no rulebox list containers (#{_Selectors.ID_INPUT} / "
+            f"#{_Selectors.ID_OUTPUT})"
         )
-    return titles
+    elif not any(
+        _is_box_node(li) for ul in lists for li in _top_level_lis(ul)
+    ):
+        issues.append("rulebox list present but no .box cards found")
+    if not any(
+        n.tag == "li" and _Selectors.CLASS_COLUMN_TITLE in n.classes()
+        for n in nodes
+    ):
+        issues.append(
+            f"no column titles (.{_Selectors.CLASS_COLUMN_TITLE})"
+        )
+    return issues
 
 
 def _stage_from_title_key(key: str) -> str | None:
@@ -401,7 +545,8 @@ def _parse_segments(li: _Node) -> tuple[str, ...]:
         (
             n
             for n in li.iter()
-            if n.tag != "#text" and "segments-container" in n.classes()
+            if n.tag != "#text"
+            and _Selectors.CLASS_SEGMENTS_CONTAINER in n.classes()
         ),
         None,
     )
@@ -409,11 +554,11 @@ def _parse_segments(li: _Node) -> tuple[str, ...]:
         return ()
     out: list[str] = []
     for n in container.iter():
-        if n.tag == "#text" or "segment" not in n.classes():
+        if n.tag == "#text" or _Selectors.CLASS_SEGMENT not in n.classes():
             continue
-        sid = (n.attrs.get("data-segment-id") or "").strip()
+        sid = (n.attrs.get(_Selectors.ATTR_SEGMENT_ID) or "").strip()
         label = _norm_text(n.text_content()) or (
-            n.attrs.get("data-i18n-key") or ""
+            n.attrs.get(_Selectors.ATTR_I18N_KEY) or ""
         ).strip()
         if not label:
             label = f"segment#{sid}" if sid else "segment"
@@ -443,7 +588,8 @@ def _parse_schedule(li: _Node) -> str:
         (
             n
             for n in li.iter()
-            if n.tag != "#text" and "box-scheduling-container" in n.classes()
+            if n.tag != "#text"
+            and _Selectors.CLASS_SCHEDULING_CONTAINER in n.classes()
         ),
         None,
     )
@@ -452,16 +598,16 @@ def _parse_schedule(li: _Node) -> str:
     for n in scope.iter():
         if (
             n.tag == "input"
-            and "box-scheduling" in n.classes()
+            and _Selectors.CLASS_SCHEDULING in n.classes()
             and "checked" in n.attrs
         ):
             checked = (n.attrs.get("value") or "").strip()
             break
-    if not checked or checked == "always_execute":
+    if not checked or checked == _Selectors.SCHEDULE_ALWAYS:
         return "Always execute"
 
     timezone = _first_text(scope, "i") if container is not None else ""
-    if checked == "define_dates":
+    if checked == _Selectors.SCHEDULE_DATES:
         parts: list[str] = []
         if timezone:
             parts.append(f"timezone: {timezone}")
@@ -469,7 +615,8 @@ def _parse_schedule(li: _Node) -> str:
             (
                 n
                 for n in scope.iter()
-                if n.tag != "#text" and "box-scheduling-dates" in n.classes()
+                if n.tag != "#text"
+                and _Selectors.CLASS_SCHEDULING_DATES in n.classes()
             ),
             None,
         )
@@ -487,23 +634,25 @@ def _parse_schedule(li: _Node) -> str:
         suffix = f" [{'; '.join(parts)}]" if parts else ""
         return f"Execute on specific days{suffix}"
 
-    if checked == "define_range":
+    if checked == _Selectors.SCHEDULE_RANGE:
         parts = []
         if timezone:
             parts.append(f"timezone: {timezone}")
-        start = _input_value(scope, "box-scheduling-range-start")
-        end = _input_value(scope, "box-scheduling-range-end")
+        start = _input_value(scope, _Selectors.NAME_SCHEDULE_RANGE_START)
+        end = _input_value(scope, _Selectors.NAME_SCHEDULE_RANGE_END)
         if start:
             parts.append(f"start: {start}")
         if end:
             parts.append(f"end: {end}")
         weekdays: list[str] = []
         for n in scope.iter():
-            if n.tag != "button" or "data-weekday" not in n.attrs:
+            if n.tag != "button" or _Selectors.ATTR_WEEKDAY not in n.attrs:
                 continue
             cls = n.classes()
-            if any(c in cls for c in ("active", "btn-primary", "selected")):
-                label = _norm_text(n.text_content()) or n.attrs.get("data-weekday", "")
+            if any(c in cls for c in _Selectors.ACTIVE_WEEKDAY_CLASSES):
+                label = _norm_text(n.text_content()) or n.attrs.get(
+                    _Selectors.ATTR_WEEKDAY, ""
+                )
                 if label and label not in weekdays:
                     weekdays.append(label)
         if weekdays:
@@ -557,7 +706,7 @@ def _parse_params(li: _Node) -> tuple[RuleBoxParam, ...]:
         (
             n
             for n in li.iter()
-            if n.tag == "div" and "form" in n.classes()
+            if n.tag == "div" and _Selectors.CLASS_FORM in n.classes()
         ),
         None,
     )
@@ -639,50 +788,31 @@ def _clean_tooltip(value: str) -> str:
 def _display_title(li: _Node) -> str:
     """Title Case title shown on the frontend card (title-bar i18n key)."""
     for n in li.iter():
-        if n.tag == "#text" or "title" not in n.classes():
+        if n.tag == "#text" or _Selectors.CLASS_TITLE not in n.classes():
             continue
         for child in n.iter():
             if child.tag == "#text":
                 continue
-            key = (child.attrs.get("data-i18n-key") or "").strip()
+            key = (child.attrs.get(_Selectors.ATTR_I18N_KEY) or "").strip()
             if key:
                 return _norm_text(html_lib.unescape(key))
     return ""
 
 
-def _raw_title_bar(li_html: str) -> str:
-    """Raw HTML of the card's title-bar (empty when not present)."""
-    match = _TITLE_BAR_OPEN_RE.search(li_html or "")
-    if match is None:
-        return ""
-    end = len(li_html)
-    form = _FORM_OPEN_RE.search(li_html, match.end())
-    if form is not None:
-        end = form.start()
-    return li_html[match.end() : end]
-
-
-def _description(li_html: str, li: _Node) -> str:
+def _description(li: _Node) -> str:
     """
     Description shown under the title (tooltip text on the title-bar).
 
-    Reads the raw attribute from the title-bar markup first so escaped
+    Reads the raw attribute captured from the start tag first so escaped
     literal angle brackets are not confused with real HTML tags. Falls back
     to the parsed title-bar DOM and finally the help-text i18n key.
     """
-    title_bar_html = _raw_title_bar(li_html)
-    if title_bar_html:
-        match = _TOOLTIP_RAW_RE.search(title_bar_html)
-        if match is not None:
-            cleaned = _clean_tooltip(match.group(1))
-            if cleaned:
-                return cleaned
-
     title_bar = next(
         (
             n
             for n in li.iter()
-            if n.tag != "#text" and "title-bar" in n.classes()
+            if n.tag != "#text"
+            and _Selectors.CLASS_TITLE_BAR in n.classes()
         ),
         None,
     )
@@ -690,46 +820,59 @@ def _description(li_html: str, li: _Node) -> str:
         for n in title_bar.iter():
             if n.tag == "#text":
                 continue
-            original = (n.attrs.get("data-original-title") or "").strip()
-            if original:
-                cleaned = _clean_tooltip(original)
+            raw = None
+            if n.raw_attrs is not None:
+                raw = n.raw_attrs.get(_Selectors.ATTR_ORIGINAL_TITLE)
+            candidates = [raw] if raw is not None else []
+            parsed = n.attrs.get(_Selectors.ATTR_ORIGINAL_TITLE)
+            if parsed and parsed not in candidates:
+                candidates.append(parsed)
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                cleaned = _clean_tooltip(candidate)
                 if cleaned:
                     return cleaned
 
     for n in li.iter():
-        if n.tag != "#text" and "help-text" in n.classes():
-            key = (n.attrs.get("data-i18n-key") or "").strip()
+        if (
+            n.tag != "#text"
+            and _Selectors.CLASS_HELP_TEXT in n.classes()
+        ):
+            key = (n.attrs.get(_Selectors.ATTR_I18N_KEY) or "").strip()
             if key:
                 return _clean_tooltip(key)
     return ""
 
 
-def _parse_box(li_html: str, stage: str, attribute: str, order: int) -> RuleBox | None:
-    root = _parse_fragment(li_html)
-    li = next((n for n in root.iter() if n.tag == "li"), None)
-    if li is None:
-        return None
+def _parse_box(
+    li: _Node, stage: str, attribute: str, order: int
+) -> RuleBox | None:
     attrs = li.attrs
-    box_id = (attrs.get("box") or "").strip()
+    box_id = (
+        attrs.get(_Selectors.ATTR_BOX) or ""
+    ).strip()
     if not box_id:
         return None
     classes = li.classes()
-    paused = any(token in _PAUSED_TOKENS for token in classes)
+    paused = any(
+        token in _Selectors.PAUSED_TOKENS for token in classes
+    )
     return RuleBox(
         stage=stage,
         attribute=attribute,
         order=order,
         box_id=box_id,
-        pid=(attrs.get("data-pid") or "").strip(),
-        title=(attrs.get("data-title") or "").strip(),
+        pid=(attrs.get(_Selectors.ATTR_PID) or "").strip(),
+        title=(attrs.get(_Selectors.ATTR_TITLE) or "").strip(),
         paused=paused,
         segments=_parse_segments(li),
         schedule=_parse_schedule(li),
-        tags=_split_csv(attrs.get("tags", "")),
-        groups=_split_csv(attrs.get("groups", "")),
+        tags=_split_csv(attrs.get(_Selectors.ATTR_TAGS, "")),
+        groups=_split_csv(attrs.get(_Selectors.ATTR_GROUPS, "")),
         params=_parse_params(li),
         display_title=_display_title(li),
-        description=_description(li_html, li),
+        description=_description(li),
     )
 
 
@@ -748,17 +891,57 @@ def parse_focus_page(
     follows; boxes in ``#dataflow-ul-output`` belong to the export stage and
     target the Export Column title that follows.
     """
-    titles = _parse_column_titles(html_text)
-    boxes: list[RuleBox] = []
+    return _parse_boxes_from_root(
+        _parse_document(html_text),
+        fallback_stage=fallback_stage,
+        fallback_attr=fallback_attr,
+    )
 
-    for ul_id, default_stage in (
-        ("dataflow-ul-input", STAGE_INTERMEDIATE),
-        ("dataflow-ul-output", STAGE_EXPORT),
-    ):
+
+def parse_focus_page_with_hint(
+    html_text: str,
+    *,
+    fallback_stage: str | None = None,
+    fallback_attr: str | None = None,
+) -> tuple[list[RuleBox], str]:
+    """Parse once and also return the diagnostic hint used on empty results."""
+    root = _parse_document(html_text)
+    boxes = _parse_boxes_from_root(
+        root,
+        fallback_stage=fallback_stage,
+        fallback_attr=fallback_attr,
+    )
+    return boxes, _diagnostic_hint_from_root(root)
+
+
+def _parse_boxes_from_root(
+    root: _Node,
+    *,
+    fallback_stage: str | None = None,
+    fallback_attr: str | None = None,
+) -> list[RuleBox]:
+    nodes = list(root.iter())
+    titles: list[tuple[int, dict[str, str]]] = []
+    lists: dict[str, list[tuple[int, _Node]]] = {}
+    for index, node in enumerate(nodes):
+        if node.tag == "ul":
+            ul_id = node.attrs.get("id") or ""
+            if ul_id in _Selectors.RULEBOX_LIST_IDS:
+                lists.setdefault(ul_id, []).append((index, node))
+        elif (
+            node.tag == "li"
+            and _Selectors.CLASS_COLUMN_TITLE in node.classes()
+        ):
+            titles.append((index, _column_title_info(node)))
+
+    boxes: list[RuleBox] = []
+    for ul_id, default_stage in _Selectors.STAGE_LISTS:
         # A page may repeat the list id when it carries several columns; map
         # each list independently to the column title that follows it.
-        for start, ul_html in _extract_uls(html_text, ul_id):
-            next_title = next((t for t in titles if t["pos"] > start), None)
+        for list_index, node in lists.get(ul_id, ()):
+            next_title = next(
+                (title for index, title in titles if index > list_index), None
+            )
             stage = default_stage
             attribute = ""
             if next_title is not None:
@@ -770,11 +953,11 @@ def parse_focus_page(
                 attribute = fallback_attr
 
             order = 0
-            for li_html in _top_level_lis(ul_html):
-                if not _is_box_li(li_html):
+            for li in _top_level_lis(node):
+                if not _is_box_node(li):
                     continue
                 order += 1
-                box = _parse_box(li_html, stage, attribute, order)
+                box = _parse_box(li, stage, attribute, order)
                 if box is not None:
                     boxes.append(box)
     return boxes
@@ -965,17 +1148,36 @@ def _cache_lock(path: Path) -> threading.Lock:
         return lock
 
 
-def update_cache(path: Path, updates: dict[str, list[RuleBox]]) -> None:
+def update_cache(
+    path: Path,
+    updates: dict[str, list[RuleBox]],
+    *,
+    normalize_keys: bool = False,
+) -> None:
     """
     Merge updates into a shared cache file under a per-file lock.
 
     Used for the per-site intermediate cache, which several channels in the
-    same run may write to concurrently.
+    same run may write to concurrently. With ``normalize_keys`` attribute
+    names are lower-cased so old mixed-case files stop duplicating entries.
     """
+    if normalize_keys:
+        updates = {
+            _attr_cache_key(attr): boxes
+            for attr, boxes in updates.items()
+            if _attr_cache_key(attr)
+        }
     if not updates:
         return
     with _cache_lock(path):
         merged = load_cache(path) if cache_is_current(path) else {}
+        if normalize_keys:
+            normalized: dict[str, list[RuleBox]] = {}
+            for attr, boxes in merged.items():
+                key = _attr_cache_key(attr)
+                if key:
+                    normalized[key] = boxes
+            merged = normalized
         merged.update(updates)
         save_cache(path, merged)
 
@@ -983,6 +1185,220 @@ def update_cache(path: Path, updates: dict[str, list[RuleBox]]) -> None:
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
+
+# (done_feeds, total_feeds, done_requests, total_requests, message)
+ProgressFn = Callable[[int, int, int, int, str], None]
+
+_negative_lock = threading.Lock()
+_negative_inter: dict[tuple[str, str], tuple[float, str]] = {}
+# Serializes enrichment runs so two concurrent callers cannot fetch the same
+# intermediate attribute at the same time; the short-term negative cache is
+# consulted once the lock is held.
+_apply_lock = threading.Lock()
+
+
+def _negative_path_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
+def _negative_sidecar(path: Path) -> Path:
+    return path.with_name(f"{path.stem}.empty.json")
+
+
+def _negative_read_disk(sidecar: Path) -> dict[str, dict[str, object]]:
+    try:
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    if (
+        not isinstance(raw, dict)
+        or raw.get("__version__") != _NEGATIVE_CACHE_VERSION
+    ):
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    out: dict[str, dict[str, object]] = {}
+    for name, item in entries.items():
+        if not isinstance(item, dict):
+            continue
+        key = _attr_cache_key(str(name))
+        if not key:
+            continue
+        previous = out.get(key)
+        if previous is not None:
+            prev_ts = previous.get("ts")
+            cur_ts = item.get("ts")
+            if isinstance(prev_ts, (int, float)) and (
+                not isinstance(cur_ts, (int, float)) or prev_ts > cur_ts
+            ):
+                continue
+        out[key] = item
+    return out
+
+
+def _negative_write_disk(
+    sidecar: Path, entries: dict[str, dict[str, object]]
+) -> None:
+    payload = {
+        "__version__": _NEGATIVE_CACHE_VERSION,
+        "entries": entries,
+    }
+    try:
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sidecar.with_name(f"{sidecar.name}.tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
+        tmp.replace(sidecar)
+    except OSError as exc:
+        print(f"[WARN] cannot write rulebox empty cache {sidecar}: {exc}")
+
+
+def _negative_drop_disk(sidecar: Path, attr: str) -> None:
+    key = _attr_cache_key(attr)
+    entries = _negative_read_disk(sidecar)
+    if key not in entries:
+        return
+    entries.pop(key, None)
+    if entries:
+        _negative_write_disk(sidecar, entries)
+        return
+    try:
+        sidecar.unlink()
+    except OSError:
+        pass
+
+
+def _negative_get(path: Path, attr: str) -> str | None:
+    normalized = _attr_cache_key(attr)
+    if not normalized:
+        return None
+    key = (_negative_path_key(path), normalized)
+    now_mono = time.monotonic()
+    with _negative_lock:
+        entry = _negative_inter.get(key)
+        if entry is not None:
+            recorded_at, hint = entry
+            if now_mono - recorded_at <= NEGATIVE_CACHE_TTL_SECONDS:
+                return hint
+            _negative_inter.pop(key, None)
+
+        # Fall back to the sidecar written by an earlier run.
+        sidecar = _negative_sidecar(path)
+        entries = _negative_read_disk(sidecar)
+        item = entries.get(normalized)
+        if item is None:
+            return None
+        ts = item.get("ts")
+        if not isinstance(ts, (int, float)):
+            return None
+        age = time.time() - float(ts)
+        if age < 0 or age > NEGATIVE_CACHE_TTL_SECONDS:
+            _negative_drop_disk(sidecar, normalized)
+            return None
+        raw_hint = item.get("hint")
+        hint = raw_hint if isinstance(raw_hint, str) else ""
+        _negative_inter[key] = (now_mono - age, hint)
+        return hint
+
+
+def _negative_set(path: Path, attr: str, hint: str) -> None:
+    normalized = _attr_cache_key(attr)
+    if not normalized:
+        return
+    key = (_negative_path_key(path), normalized)
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    with _negative_lock:
+        _negative_inter[key] = (now_mono, hint or "")
+        sidecar = _negative_sidecar(path)
+        entries = _negative_read_disk(sidecar)
+        for name in list(entries):
+            item = entries[name]
+            ts = item.get("ts")
+            if (
+                not isinstance(ts, (int, float))
+                or now_wall - float(ts) > NEGATIVE_CACHE_TTL_SECONDS
+                or now_wall < float(ts)
+            ):
+                entries.pop(name, None)
+        entries[normalized] = {"ts": now_wall, "hint": hint or ""}
+        _negative_write_disk(sidecar, entries)
+
+
+def _negative_clear(path: Path, attr: str) -> None:
+    normalized = _attr_cache_key(attr)
+    if not normalized:
+        return
+    key = (_negative_path_key(path), normalized)
+    with _negative_lock:
+        _negative_inter.pop(key, None)
+        _negative_drop_disk(_negative_sidecar(path), normalized)
+
+
+def reset_negative_cache() -> None:
+    """Clear the in-memory empty-page cache (persisted entries remain)."""
+    with _negative_lock:
+        _negative_inter.clear()
+
+
+class _ProgressReporter:
+    """Thread-safe progress snapshot forwarded to the optional callback."""
+
+    def __init__(
+        self, callback: ProgressFn | None, total_feeds: int
+    ) -> None:
+        self._callback = callback
+        self._lock = threading.Lock()
+        self.total_feeds = total_feeds
+        self.done_feeds = 0
+        self.done_requests = 0
+        self.total_requests = 0
+
+    def set(
+        self,
+        *,
+        done_feeds: int | None = None,
+        done_requests: int | None = None,
+        total_requests: int | None = None,
+    ) -> None:
+        with self._lock:
+            if done_feeds is not None:
+                self.done_feeds = done_feeds
+            if done_requests is not None:
+                self.done_requests = done_requests
+            if total_requests is not None:
+                self.total_requests = total_requests
+
+    def advance_feed(self) -> None:
+        with self._lock:
+            self.done_feeds += 1
+
+    def emit(self, message: str = "") -> None:
+        callback = self._callback
+        if callback is None:
+            return
+        with self._lock:
+            args = (
+                self.done_feeds,
+                self.total_feeds,
+                self.done_requests,
+                self.total_requests,
+            )
+        try:
+            callback(*args, message)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def say(self, text: str) -> None:
+        """Print a log line and mirror it to the progress callback."""
+        print(text)
+        self.emit(text)
 
 
 def _is_cancelled(cancel_event: threading.Event | None) -> bool:
@@ -1037,20 +1453,60 @@ def _boxes_for_target(
     return out
 
 
-def apply_one(
-    result: ChannelResult,
+def _iter_fetched_pages(
+    requests: list[tuple[focus.FocusRequest, object]],
+    auth_file: Path,
+    cancel_event: threading.Event | None,
+    reporter: _ProgressReporter,
+    *,
+    base_done: int,
+):
+    """Yield (request, meta, page) as pages complete, updating progress."""
+    if not requests:
+        return
+    state = {"done": 0}
+
+    def on_progress(done: int, _total: int) -> None:
+        state["done"] = done
+        reporter.set(done_requests=base_done + done)
+        reporter.emit()
+
+    focus_requests = [request for request, _ in requests]
+    pages = focus.iter_requests(
+        focus_requests,
+        auth_file,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+    )
+    completed = False
+    try:
+        for index, _request, page in pages:
+            request, meta = requests[index]
+            yield request, meta, page
+        completed = True
+    finally:
+        close = getattr(pages, "close", None)
+        if close is not None:
+            close()
+        # Account for custom/test fetchers that never invoke on_progress.
+        if completed and state["done"] < len(requests):
+            reporter.set(done_requests=base_done + len(requests))
+            reporter.emit()
+
+
+def _apply_many_locked(
+    results: list[ChannelResult],
     opts: PipelineOptions,
     auth_file: Path,
-    cancel_event: threading.Event | None = None,
+    cancel_event: threading.Event | None,
+    progress: ProgressFn | None,
 ) -> None:
-    """
-    Retrieve rulebox details for one ChannelResult in place.
-
-    Never raises: failures are logged and leave the channel report intact.
-    """
-    if result.error is not None or not result.rows:
-        return
-    if _is_cancelled(cancel_event):
+    active = [
+        result
+        for result in results
+        if result.error is None and result.rows
+    ]
+    if not active or _is_cancelled(cancel_event):
         return
 
     stages = tuple(
@@ -1061,162 +1517,338 @@ def apply_one(
     if not stages:
         return
 
-    try:
-        sel = result.selection
+    cache_dir = opts.rulebox_cache_dir
+    attrs_filter = tuple(opts.rulebox_attrs or ())
+    site_inter_paths: dict[str, Path] = {}
+    site_inter_caches: dict[str, dict[str, list[RuleBox]]] = {}
+    site_inter_updates: dict[str, dict[str, list[RuleBox]]] = {}
+    site_inter_dirty: set[str] = set()
+    entries: list[dict[str, object]] = []
+
+    # -- plan: collect targets and load caches --------------------------
+    for res in active:
+        if _is_cancelled(cancel_event):
+            break
+        sel = res.selection
         html_text = (
-            _read_html(result.html_path) if STAGE_EXPORT in stages else ""
+            _read_html(res.html_path) if STAGE_EXPORT in stages else ""
         )
-        attrs_filter = tuple(opts.rulebox_attrs or ())
         targets = collect_targets(
-            result.rows,
+            res.rows,
             html_text,
             stages,
             attrs_filter,
             match=opts.rulebox_attr_match,
         )
-        if not targets:
-            print(
-                f"[INFO] rulebox: no matching attributes for {sel.channel_name}"
-            )
-            return
+        site_id = sel.site_id
+        if site_id not in site_inter_paths:
+            inter_path = intermediate_cache_path(cache_dir, site_id)
+            site_inter_paths[site_id] = inter_path
+            loaded_inter: dict[str, list[RuleBox]] = {}
+            if not opts.refresh and cache_is_current(inter_path):
+                for name, boxes in load_cache(inter_path).items():
+                    key = _attr_cache_key(name)
+                    if key:
+                        loaded_inter[key] = boxes
+            site_inter_caches[site_id] = loaded_inter
+            site_inter_updates[site_id] = {}
 
-        cache_dir = opts.rulebox_cache_dir
         export_path = export_cache_path(cache_dir, sel.channel_id)
-        inter_path = intermediate_cache_path(cache_dir, sel.site_id)
-
         export_cache = (
-            {} if opts.refresh or not cache_is_current(export_path)
+            {}
+            if opts.refresh or not cache_is_current(export_path)
             else load_cache(export_path)
         )
-        inter_cache = (
-            {} if opts.refresh or not cache_is_current(inter_path)
-            else load_cache(inter_path)
+        entries.append(
+            {
+                "result": res,
+                "site_id": site_id,
+                "targets": targets,
+                "export_targets": [
+                    t for t in targets if t.stage == STAGE_EXPORT
+                ],
+                "inter_targets": [
+                    t for t in targets if t.stage == STAGE_INTERMEDIATE
+                ],
+                "export_path": export_path,
+                "export_cache": export_cache,
+                "export_dirty": False,
+                "failures": [],
+                # Export attributes whose focus page parsed to zero ruleboxes.
+                "empty_targets": set(),
+            }
         )
 
-        export_targets = [t for t in targets if t.stage == STAGE_EXPORT]
-        inter_targets = [t for t in targets if t.stage == STAGE_INTERMEDIATE]
+    if not entries:
+        return
 
-        failures: list[tuple[focus.FocusTarget, str]] = []
-        export_dirty = False
-        inter_dirty = False
-        inter_updates: dict[str, list[RuleBox]] = {}
+    reporter = _ProgressReporter(progress, len(entries))
 
-        # Phase 1: export focus pages. They also expose the upstream
-        # intermediate column's applied boxes, which we cache into the site
-        # intermediate cache so other exports do not re-fetch them.
-        missing_export = [t for t in export_targets if t.attr not in export_cache]
-        if missing_export:
-            pages = focus.fetch_pages(
-                missing_export,
-                sel.site_id,
-                sel.channel_id,
-                auth_file,
-                cancel_event=cancel_event,
+    # -- export requests: one per (channel, export attribute) -----------
+    export_requests: list[tuple[focus.FocusRequest, dict[str, object]]] = []
+    for entry in entries:
+        sel = entry["result"].selection  # type: ignore[union-attr]
+        for target in entry["export_targets"]:  # type: ignore[union-attr]
+            if target.attr in entry["export_cache"]:  # type: ignore[operator]
+                continue
+            export_requests.append(
+                (
+                    focus.FocusRequest(
+                        target, entry["site_id"], sel.channel_id  # type: ignore[arg-type]
+                    ),
+                    entry,
+                )
             )
-            for page in pages:
-                target = page.target
-                if page.error:
-                    if page.error != "cancelled":
-                        failures.append((target, page.error))
-                    continue
-                parsed = parse_focus_page(
-                    page.html or "",
-                    fallback_stage=target.stage,
-                    fallback_attr=target.attr,
-                )
-                export_boxes = _boxes_for_target(
-                    parsed, STAGE_EXPORT, target.attr
-                )
-                if not export_boxes:
-                    # Never cache an empty parse as "no ruleboxes": that
-                    # hides page-structure changes until --refresh. Leave
-                    # the attribute uncached so a future run can retry.
-                    hint = (
-                        ""
-                        if _has_rulebox_list(page.html or "")
-                        else " (no dataflow-ul-* list in page)"
-                    )
-                    print(
-                        f"[WARN] rulebox export/{target.attr}: no boxes "
-                        f"parsed{hint}; not cached"
-                    )
-                    failures.append(
-                        (target, "no ruleboxes parsed (not cached)")
-                    )
-                    continue
-                export_cache[target.attr] = export_boxes
-                export_dirty = True
 
-                # One export page can expose intermediate box groups for
-                # more than one attribute; cache each group separately.
-                bonus_by_attr: dict[str, list[RuleBox]] = {}
-                for box in parsed:
-                    if box.stage == STAGE_EXPORT or not box.attribute:
-                        continue
-                    bonus_by_attr.setdefault(box.attribute, []).append(box)
-                for bonus_attr, bonus_boxes in bonus_by_attr.items():
-                    inter_cache[bonus_attr] = bonus_boxes
-                    inter_updates[bonus_attr] = bonus_boxes
-                    inter_dirty = True
+    reporter.set(total_requests=len(export_requests))
+    reporter.say(
+        f"[INFO] rulebox: {len(entries)} feed(s), "
+        f"{len(export_requests)} export page(s) to fetch"
+    )
 
-        # Phase 2: intermediate focus pages still missing after phase 1.
-        missing_inter = [t for t in inter_targets if t.attr not in inter_cache]
-        if missing_inter and not _is_cancelled(cancel_event):
-            pages = focus.fetch_pages(
-                missing_inter,
-                sel.site_id,
-                sel.channel_id,
-                auth_file,
-                cancel_event=cancel_event,
+    for entry in entries:
+        if entry["targets"]:
+            continue
+        reporter.advance_feed()
+        reporter.say(
+            f"[INFO] rulebox: no matching attributes for "
+            f"{entry['result'].selection.channel_name}"  # type: ignore[union-attr]
+        )
+
+    flush_interval = 15.0
+    last_export_flush = time.monotonic()
+
+    def flush_export_caches() -> None:
+        nonlocal last_export_flush
+        for item in entries:
+            if item["export_dirty"]:
+                save_cache(item["export_path"], item["export_cache"])  # type: ignore[arg-type]
+                item["export_dirty"] = False
+        last_export_flush = time.monotonic()
+
+    if export_requests and not _is_cancelled(cancel_event):
+        for request, entry, page in _iter_fetched_pages(
+            export_requests,
+            auth_file,
+            cancel_event,
+            reporter,
+            base_done=0,
+        ):
+            if _is_cancelled(cancel_event):
+                break
+            # Checkpoint finished feeds regularly so an interrupted batch
+            # keeps its progress instead of losing every fetched page.
+            if time.monotonic() - last_export_flush >= flush_interval:
+                flush_export_caches()
+            target = request.target
+            if page.error:
+                if page.error != "cancelled":
+                    entry["failures"].append((target, page.error))  # type: ignore[union-attr]
+                    reporter.say(
+                        f"[WARN] rulebox export/{target.attr}: {page.error}"
+                    )
+                continue
+            parsed, hint = parse_focus_page_with_hint(
+                page.html or "",
+                fallback_stage=target.stage,
+                fallback_attr=target.attr,
             )
-            for page in pages:
-                target = page.target
-                if page.error:
-                    if page.error != "cancelled":
-                        failures.append((target, page.error))
-                    continue
-                parsed = parse_focus_page(
-                    page.html or "",
-                    fallback_stage=target.stage,
-                    fallback_attr=target.attr,
+            export_boxes = _boxes_for_target(
+                parsed, STAGE_EXPORT, target.attr
+            )
+            if not export_boxes:
+                # Never cache an empty parse as "no ruleboxes": that
+                # hides page-structure changes until --refresh.
+                entry["failures"].append(  # type: ignore[union-attr]
+                    (target, "no ruleboxes parsed (not cached)")
                 )
-                inter_boxes = _boxes_for_target(
-                    parsed, STAGE_INTERMEDIATE, target.attr
+                entry["empty_targets"].add(target.attr.lower())  # type: ignore[union-attr]
+                reporter.say(
+                    f"[WARN] rulebox export/{target.attr}: no boxes "
+                    f"parsed{hint}; not cached"
                 )
-                if not inter_boxes:
-                    hint = (
-                        ""
-                        if _has_rulebox_list(page.html or "")
-                        else " (no dataflow-ul-* list in page)"
-                    )
-                    print(
-                        f"[WARN] rulebox intermediate/{target.attr}: no "
-                        f"boxes parsed{hint}; not cached"
-                    )
-                    failures.append(
-                        (target, "no ruleboxes parsed (not cached)")
-                    )
+                continue
+            entry["export_cache"][target.attr] = export_boxes  # type: ignore[index]
+            entry["export_dirty"] = True
+
+            # One export page can expose intermediate box groups for
+            # more than one attribute; cache each group separately.
+            bonus_by_attr: dict[str, list[RuleBox]] = {}
+            for box in parsed:
+                if box.stage == STAGE_EXPORT or not box.attribute:
                     continue
-                inter_cache[target.attr] = inter_boxes
-                inter_updates[target.attr] = inter_boxes
-                inter_dirty = True
+                bonus_key = _attr_cache_key(box.attribute)
+                if not bonus_key:
+                    continue
+                bonus_by_attr.setdefault(bonus_key, []).append(box)
+            if bonus_by_attr:
+                site_id = entry["site_id"]
+                inter_cache = site_inter_caches[site_id]  # type: ignore[index]
+                updates = site_inter_updates[site_id]  # type: ignore[index]
+                inter_path = site_inter_paths[site_id]  # type: ignore[index]
+                for bonus_key, bonus_boxes in bonus_by_attr.items():
+                    inter_cache[bonus_key] = bonus_boxes
+                    updates[bonus_key] = bonus_boxes
+                    site_inter_dirty.add(site_id)  # type: ignore[arg-type]
+                    _negative_clear(inter_path, bonus_key)
 
-        if export_dirty:
-            save_cache(export_path, export_cache)
-        if inter_dirty:
-            update_cache(inter_path, inter_updates)
+    # Persist export caches even if a later phase is cancelled.
+    flush_export_caches()
 
+    export_done = len(export_requests)
+
+    # -- intermediate requests: deduplicated per (site, attribute) ------
+    pending: dict[tuple[str, str], dict[str, object]] = {}
+    for entry in entries:
+        site_id = entry["site_id"]
+        inter_cache = site_inter_caches[site_id]  # type: ignore[index]
+        for target in entry["inter_targets"]:  # type: ignore[union-attr]
+            cache_key = _attr_cache_key(target.attr)
+            if not cache_key or cache_key in inter_cache:
+                continue
+            key = (site_id, cache_key)  # type: ignore[assignment]
+            rec = pending.get(key)
+            if rec is None:
+                rec = {
+                    "site_id": site_id,
+                    "attr": target.attr,
+                    "cache_key": cache_key,
+                    "channel_id": entry["result"].selection.channel_id,  # type: ignore[union-attr]
+                    "error": None,
+                    # Confirmed empty parse (current or negative cache).
+                    "empty": False,
+                }
+                pending[key] = rec
+
+    inter_requests: list[
+        tuple[focus.FocusRequest, dict[str, object]]
+    ] = []
+    skipped_negative = 0
+    for rec in pending.values():
+        inter_path = site_inter_paths[rec["site_id"]]  # type: ignore[index]
+        attr = rec["attr"]  # type: ignore[assignment]
+        if not opts.refresh:
+            hint = _negative_get(inter_path, attr)  # type: ignore[arg-type]
+            if hint is not None:
+                rec["error"] = (
+                    "no ruleboxes parsed (skipped recent empty result)"
+                )
+                rec["empty"] = True
+                skipped_negative += 1
+                continue
+        request = focus.FocusRequest(
+            focus.FocusTarget(STAGE_INTERMEDIATE, attr, attr),  # type: ignore[arg-type]
+            rec["site_id"],  # type: ignore[arg-type]
+            rec["channel_id"],  # type: ignore[arg-type]
+        )
+        inter_requests.append((request, rec))
+
+    reporter.set(
+        done_requests=export_done,
+        total_requests=export_done + len(inter_requests),
+    )
+    if skipped_negative:
+        reporter.say(
+            f"[INFO] rulebox: skipped {skipped_negative} intermediate "
+            f"page(s) with recent empty result"
+        )
+    if inter_requests:
+        reporter.say(
+            f"[INFO] rulebox: {len(inter_requests)} intermediate page(s) "
+            f"to fetch"
+        )
+    else:
+        reporter.emit()
+
+    last_inter_flush = time.monotonic()
+
+    def flush_inter_caches() -> None:
+        nonlocal last_inter_flush
+        for site_id in list(site_inter_dirty):
+            updates = site_inter_updates[site_id]
+            if updates:
+                update_cache(
+                    site_inter_paths[site_id], updates, normalize_keys=True
+                )
+                updates.clear()
+        site_inter_dirty.clear()
+        last_inter_flush = time.monotonic()
+
+    if inter_requests and not _is_cancelled(cancel_event):
+        for request, rec, page in _iter_fetched_pages(
+            inter_requests,
+            auth_file,
+            cancel_event,
+            reporter,
+            base_done=export_done,
+        ):
+            if _is_cancelled(cancel_event):
+                break
+            if time.monotonic() - last_inter_flush >= flush_interval:
+                flush_inter_caches()
+            target = request.target
+            attr = rec["attr"]  # type: ignore[assignment]
+            if page.error:
+                if page.error != "cancelled":
+                    rec["error"] = page.error
+                    reporter.say(
+                        f"[WARN] rulebox intermediate/{attr}: {page.error}"
+                    )
+                continue
+            parsed, hint = parse_focus_page_with_hint(
+                page.html or "",
+                fallback_stage=target.stage,
+                fallback_attr=target.attr,
+            )
+            inter_boxes = _boxes_for_target(
+                parsed, STAGE_INTERMEDIATE, target.attr
+            )
+            if not inter_boxes:
+                site_id = rec["site_id"]
+                rec["error"] = "no ruleboxes parsed (not cached)"
+                rec["empty"] = True
+                _negative_set(
+                    site_inter_paths[site_id],  # type: ignore[index]
+                    attr,  # type: ignore[arg-type]
+                    hint,
+                )
+                reporter.say(
+                    f"[WARN] rulebox intermediate/{attr}: no boxes "
+                    f"parsed{hint}; not cached"
+                )
+                continue
+            site_id = rec["site_id"]
+            _negative_clear(
+                site_inter_paths[site_id],  # type: ignore[index]
+                attr,  # type: ignore[arg-type]
+            )
+            cache_key = rec.get("cache_key") or _attr_cache_key(attr)
+            site_inter_caches[site_id][cache_key] = inter_boxes  # type: ignore[index]
+            site_inter_updates[site_id][cache_key] = inter_boxes  # type: ignore[index]
+            site_inter_dirty.add(site_id)  # type: ignore[arg-type]
+
+    flush_inter_caches()
+
+    # -- attach boxes + per-feed summaries ------------------------------
+    stage_rank = {STAGE_INTERMEDIATE: 0, STAGE_EXPORT: 1}
+    for entry in entries:
+        if not entry["targets"]:
+            continue
+        res = entry["result"]
+        export_cache = entry["export_cache"]
         collected: list[RuleBox] = []
-        for target in export_targets:
-            if target.attr in export_cache:
-                collected.extend(export_cache[target.attr])
-        for target in inter_targets:
-            if target.attr in inter_cache:
-                collected.extend(inter_cache[target.attr])
+        for target in entry["export_targets"]:  # type: ignore[union-attr]
+            if target.attr in export_cache:  # type: ignore[operator]
+                collected.extend(export_cache[target.attr])  # type: ignore[index]
+        site_id = entry["site_id"]
+        inter_cache = site_inter_caches[site_id]  # type: ignore[index]
+        for target in entry["inter_targets"]:  # type: ignore[union-attr]
+            cache_key = _attr_cache_key(target.attr)
+            if cache_key in inter_cache:
+                collected.extend(inter_cache[cache_key])
 
-        row_pos = row_position_map(result.rows)
-        stage_rank = {STAGE_INTERMEDIATE: 0, STAGE_EXPORT: 1}
-        fallback_row = len(result.rows or []) + 1
+        row_pos = row_position_map(res.rows)
+        fallback_row = len(res.rows or []) + 1
         collected.sort(
             key=lambda b: (
                 row_pos.get(
@@ -1228,15 +1860,77 @@ def apply_one(
             )
         )
         if collected:
-            result.ruleboxes = collected
+            res.ruleboxes = collected
 
-        for target, error in failures:
-            print(f"[WARN] rulebox {target.stage}/{target.attr}: {error}")
-        box_count = len(collected)
-        note = f", {len(failures)} page(s) failed" if failures else ""
-        print(
-            f"[INFO] rulebox: {box_count} box(es) for {sel.channel_name}{note}"
+        empty_attrs = getattr(res, "empty_ruleboxes", None)
+        if empty_attrs is None:
+            empty_attrs = set()
+            try:
+                res.empty_ruleboxes = empty_attrs
+            except Exception:  # noqa: BLE001
+                pass
+        for name in entry["empty_targets"]:  # type: ignore[union-attr]
+            empty_attrs.add((STAGE_EXPORT, str(name).lower()))
+
+        failed_pages = len(entry["failures"])  # type: ignore[arg-type]
+        for target in entry["inter_targets"]:  # type: ignore[union-attr]
+            cache_key = _attr_cache_key(target.attr)
+            if cache_key in inter_cache:
+                continue
+            rec = pending.get((site_id, cache_key))
+            if rec is not None and rec.get("error"):
+                failed_pages += 1
+            if rec is not None and rec.get("empty"):
+                empty_attrs.add((STAGE_INTERMEDIATE, target.attr.lower()))
+
+        reporter.advance_feed()
+        note = (
+            f", {failed_pages} page(s) failed" if failed_pages else ""
         )
+        reporter.say(
+            f"[INFO] rulebox: {len(collected)} box(es) for "
+            f"{res.selection.channel_name}{note}"
+        )
+
+
+def apply_many(
+    results: list[ChannelResult],
+    opts: PipelineOptions,
+    auth_file: Path,
+    cancel_event: threading.Event | None = None,
+    progress: ProgressFn | None = None,
+) -> None:
+    """
+    Retrieve rulebox details for several channels in one batched run.
+
+    Export focus pages are fetched per channel (their cache is per channel);
+    intermediate focus pages are deduplicated per site across all channels.
+    Empty intermediate parses are remembered in memory for a short time so
+    they are not re-requested by later feeds. Never raises: failures are
+    logged and leave channel reports intact.
+    """
+    try:
+        with _apply_lock:
+            _apply_many_locked(
+                list(results), opts, auth_file, cancel_event, progress
+            )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[WARN] rulebox enrichment skipped: "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+
+def apply_one(
+    result: ChannelResult,
+    opts: PipelineOptions,
+    auth_file: Path,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Single-channel convenience wrapper around :func:`apply_many`."""
+    try:
+        with _apply_lock:
+            _apply_many_locked([result], opts, auth_file, cancel_event, None)
     except Exception as exc:  # noqa: BLE001
         print(
             f"[WARN] rulebox enrichment skipped for "

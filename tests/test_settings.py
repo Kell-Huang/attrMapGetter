@@ -129,7 +129,7 @@ class SettingsTests(unittest.TestCase):
         )
         self.assertNotIn("export_marker", data["validation"])
         self.assertIn("focus_workers", data["http"])
-        self.assertEqual(data["http"]["focus_workers"], 6)
+        self.assertEqual(data["http"]["focus_workers"], 10)
         self.assertIn("focus_max_interval", data["http"])
         self.assertIn("focus_batch_pause_every", data["http"])
         self.assertIn("overview_request_delay_min", data["http"])

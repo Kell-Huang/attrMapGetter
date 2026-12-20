@@ -128,6 +128,152 @@ class TooltipAndDescriptionTests(unittest.TestCase):
         self.assertEqual(boxes[0].description, "Help & fallback")
 
 
+class GoldenFocusFixtureTests(unittest.TestCase):
+    """Regression coverage against a representative, desensitized page."""
+
+    def test_golden_fixture_parse(self) -> None:
+        fixture = (
+            Path(__file__).resolve().parent
+            / "fixtures"
+            / "rulebox_focus_golden.html"
+        )
+        html = fixture.read_text(encoding="utf-8")
+        boxes = rulebox.parse_focus_page(html)
+        self.assertEqual(
+            [(b.box_id, b.stage, b.attribute, b.order) for b in boxes],
+            [
+                ("301", "intermediate", "Intermediate & Attr", 1),
+                ("201", "export", "Exported & Attr", 1),
+                ("202", "export", "Exported & Attr", 2),
+            ],
+        )
+        # Nested option <ul><li> buttons and <template> defaults are ignored.
+        self.assertNotIn("999", [b.box_id for b in boxes])
+        self.assertNotIn("9999", [b.box_id for b in boxes])
+        self.assertNotIn("8888", [b.box_id for b in boxes])
+
+        first = boxes[0]
+        self.assertEqual(first.display_title, "Set Value if Contains")
+        self.assertEqual(first.description, "Sets a value when text matches")
+        self.assertEqual(first.tags, ("assign", "replace"))
+        self.assertEqual(first.groups, ("groupA", "groupB"))
+        self.assertEqual(first.segments, ())
+        self.assertEqual(first.schedule, "Always execute")
+
+        export_one = boxes[1]
+        self.assertEqual(export_one.display_title, "Append Column")
+        self.assertEqual(export_one.description, "Append <br> and bold")
+        self.assertEqual(export_one.segments, ("Wholesale", "Retail"))
+        self.assertEqual(
+            export_one.schedule,
+            "Execute on specific days"
+            " [timezone: Europe/Amsterdam; dates: 2026-01-01]",
+        )
+        params = {p.name: p for p in export_one.params}
+        self.assertEqual(set(params), {"mode", "flag", "template", "value"})
+        self.assertEqual(params["mode"].label, "Mode")
+        self.assertEqual(params["mode"].value, "Text After")
+        self.assertEqual(params["mode"].options, ("First", "Text After"))
+        self.assertEqual(params["flag"].kind, "checkbox")
+        self.assertEqual(params["flag"].value, "true")
+        self.assertEqual(params["template"].kind, "textarea")
+        self.assertEqual(params["template"].value, "<span>{{ value }}</span>")
+        self.assertEqual(params["value"].value, "=SUM(1)")
+
+        export_two = boxes[2]
+        self.assertTrue(export_two.paused)
+        self.assertEqual(export_two.description, "Fallback & help")
+        self.assertEqual(
+            export_two.schedule,
+            "Execute between two dates"
+            " [timezone: UTC; start: 2026-01-01; end: 2026-02-01;"
+            " weekdays: Mon]",
+        )
+        self.assertEqual(export_two.params[0].value, "Keep")
+
+    def test_strip_template_blocks_handles_nesting(self) -> None:
+        html = (
+            "before<template id='a'>A<template id='b'>B</template>C</template>"
+            "after"
+        )
+        self.assertEqual(rulebox._strip_template_blocks(html), "beforeafter")
+
+    def test_tree_builder_keeps_only_rulebox_regions(self) -> None:
+        html = focus_page(
+            '<div class="chrome"><p>noise</p>'
+            '<ul id="other"><li box="9" class="box"></li></ul></div>',
+            '<section class="wrapper">',
+            make_ul("dataflow-ul-output", [make_box("1")]),
+            "</section>",
+            '<div class="noise"><span>ignore me</span></div>',
+            column_title("Exp"),
+        )
+        root = rulebox._parse_document(html)
+        self.assertEqual(
+            [(node.tag, node.attrs.get("id")) for node in root.children],
+            [("ul", "dataflow-ul-output"), ("li", None)],
+        )
+        self.assertEqual(
+            root.children[1].attrs.get("class"),
+            "dataflow-column-title",
+        )
+        boxes = rulebox.parse_focus_page(html)
+        self.assertEqual(
+            [(box.box_id, box.attribute) for box in boxes],
+            [("1", "Exp")],
+        )
+
+    def test_textarea_template_markup_is_preserved(self) -> None:
+        template_value = '<template id="x">inner</template>'
+        html = focus_page(
+            make_ul(
+                "dataflow-ul-output",
+                [
+                    make_box(
+                        "1",
+                        form_html=(
+                            '<textarea name="template">'
+                            f"{template_value}</textarea>"
+                        ),
+                    )
+                ],
+            ),
+            column_title("Exp"),
+        )
+        boxes = rulebox.parse_focus_page(html)
+        self.assertEqual(len(boxes), 1)
+        params = {p.name: p.value for p in boxes[0].params}
+        self.assertEqual(params["template"], template_value)
+
+    def test_diagnose_reports_missing_structures(self) -> None:
+        self.assertEqual(
+            rulebox.diagnose_focus_page(
+                "<html><body><p>nothing</p></body></html>"
+            ),
+            [
+                "no rulebox list containers"
+                " (#dataflow-ul-input / #dataflow-ul-output)",
+                "no column titles (.dataflow-column-title)",
+            ],
+        )
+        no_cards = (
+            '<li class="dataflow-column-title">Exp</li>'
+            '<ul id="dataflow-ul-output"><li>not a box</li></ul>'
+        )
+        self.assertEqual(
+            rulebox.diagnose_focus_page(no_cards),
+            ["rulebox list present but no .box cards found"],
+        )
+        no_titles = (
+            '<ul id="dataflow-ul-output">'
+            '<li box="1" class="box"></li></ul>'
+        )
+        self.assertEqual(
+            rulebox.diagnose_focus_page(no_titles),
+            ["no column titles (.dataflow-column-title)"],
+        )
+
+
 class RuleBoxParsingTests(unittest.TestCase):
     def test_parse_box_metadata_and_params(self) -> None:
         form = (
@@ -458,6 +604,18 @@ class RuleBoxCacheTests(unittest.TestCase):
         self.assertEqual(loaded["A"][0].order, 2)
         self.assertIn("B", loaded)
 
+    def test_update_cache_normalize_keys_merges_legacy_case_variants(self) -> None:
+        path = self.tmp / "intermediate" / "site_103.json"
+        rulebox.save_cache(path, {"Inter": [self._box("Inter", order=1)]})
+        rulebox.update_cache(
+            path,
+            {"inter": [self._box("inter", order=2)]},
+            normalize_keys=True,
+        )
+        loaded = rulebox.load_cache(path)
+        self.assertEqual(set(loaded), {"inter"})
+        self.assertEqual(loaded["inter"][0].order, 2)
+
     def test_update_cache_starts_fresh_from_stale_file(self) -> None:
         path = self.tmp / "intermediate" / "site_101.json"
         stale = {rulebox.CACHE_VERSION_KEY: 1, "Old": [self._box("Old").to_dict()]}
@@ -488,22 +646,26 @@ class RuleBoxApplyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="amg_rulebox_apply_"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        rulebox.reset_negative_cache()
         self.sel = make_selection("600")
         self.auth = self.tmp / "auth.json"
 
     def _opts(self, **kwargs) -> PipelineOptions:
         return PipelineOptions(out_dir=self.tmp, **kwargs)
 
-    def _write_html(self, *field_names: str) -> Path:
+    def _write_html_for(self, channel_id: str, *field_names: str) -> Path:
         links = "".join(
-            f'<a href="/index/slimedit/site/100/channel/600/ef/c%3A{i}/focus/export"'
+            f'<a href="/index/slimedit/site/100/channel/{channel_id}/ef/c%3A{i}/focus/export"'
             f' title="{name}">x</a>'
             for i, name in enumerate(field_names, start=1)
         )
-        path = self.tmp / "html" / "slimedit_600.txt"
+        path = self.tmp / "html" / f"slimedit_{channel_id}.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(links, encoding="utf-8")
         return path
+
+    def _write_html(self, *field_names: str) -> Path:
+        return self._write_html_for("600", *field_names)
 
     def _result(self, rows, html_path: Path | None = None, channel_id: str = "600"):
         sel = self.sel if channel_id == "600" else make_selection(channel_id)
@@ -520,10 +682,10 @@ class RuleBoxApplyTests(unittest.TestCase):
         opts = self._opts(rulebox_stages=("export",))
 
         def fake_pages(targets, *a, **k):
-            return [focus.FocusPage(t, html="<html>no list</html>") for t in targets]
+            return [(i, r, focus.FocusPage(r.target, html="<html>no list</html>")) for i, r in enumerate(targets)]
 
         out = io.StringIO()
-        with mock.patch.object(rulebox.focus, "fetch_pages", side_effect=fake_pages):
+        with mock.patch.object(rulebox.focus, "iter_requests", side_effect=fake_pages):
             with contextlib.redirect_stdout(out):
                 rulebox.apply_one(result, opts, self.auth)
 
@@ -531,7 +693,8 @@ class RuleBoxApplyTests(unittest.TestCase):
         self.assertFalse(cache.exists())
         self.assertEqual(result.ruleboxes, [])
         self.assertIn("not cached", out.getvalue())
-        self.assertIn("no dataflow-ul-* list", out.getvalue())
+        self.assertIn("no rulebox list containers", out.getvalue())
+        self.assertIn("no column titles", out.getvalue())
 
     def test_non_empty_page_caches_and_populates(self) -> None:
         rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]
@@ -552,10 +715,8 @@ class RuleBoxApplyTests(unittest.TestCase):
         opts = self._opts(rulebox_stages=("export",))
         with mock.patch.object(
             rulebox.focus,
-            "fetch_pages",
-            side_effect=lambda targets, *a, **k: [
-                focus.FocusPage(t, html=page) for t in targets
-            ],
+            "iter_requests",
+            side_effect=lambda targets, *a, **k: [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(targets)],
         ) as fetch:
             result = self._result(rows, html_path)
             rulebox.apply_one(result, opts, self.auth)
@@ -576,7 +737,7 @@ class RuleBoxApplyTests(unittest.TestCase):
         cached_result = self._result(rows, html_path)
         with mock.patch.object(
             rulebox.focus,
-            "fetch_pages",
+            "iter_requests",
             side_effect=AssertionError("should use cached ruleboxes"),
         ):
             rulebox.apply_one(cached_result, opts, self.auth)
@@ -586,10 +747,8 @@ class RuleBoxApplyTests(unittest.TestCase):
         refreshed_result = self._result(rows, html_path)
         with mock.patch.object(
             rulebox.focus,
-            "fetch_pages",
-            side_effect=lambda targets, *a, **k: [
-                focus.FocusPage(t, html=page) for t in targets
-            ],
+            "iter_requests",
+            side_effect=lambda targets, *a, **k: [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(targets)],
         ) as fetch2:
             rulebox.apply_one(refreshed_result, self._opts(rulebox_stages=("export",), refresh=True), self.auth)
         self.assertEqual(fetch2.call_count, 1)
@@ -608,10 +767,8 @@ class RuleBoxApplyTests(unittest.TestCase):
         )
         with mock.patch.object(
             rulebox.focus,
-            "fetch_pages",
-            side_effect=lambda targets, *a, **k: [
-                focus.FocusPage(t, html=page) for t in targets
-            ],
+            "iter_requests",
+            side_effect=lambda targets, *a, **k: [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(targets)],
         ) as fetch:
             result = self._result(rows, html_path)
             rulebox.apply_one(result, opts, self.auth)
@@ -632,10 +789,10 @@ class RuleBoxApplyTests(unittest.TestCase):
         calls = []
 
         def fake_pages(targets, *a, **k):
-            calls.append([(t.stage, t.attr) for t in targets])
-            return [focus.FocusPage(t, html=page) for t in targets]
+            calls.append([(r.target.stage, r.target.attr) for r in targets])
+            return [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(targets)]
 
-        with mock.patch.object(rulebox.focus, "fetch_pages", side_effect=fake_pages):
+        with mock.patch.object(rulebox.focus, "iter_requests", side_effect=fake_pages):
             result = self._result(rows, html_path)
             rulebox.apply_one(result, opts, self.auth)
 
@@ -646,7 +803,7 @@ class RuleBoxApplyTests(unittest.TestCase):
         )
         site_cache = rulebox.intermediate_cache_path(opts.rulebox_cache_dir, "100")
         self.assertTrue(rulebox.cache_is_current(site_cache))
-        self.assertIn("Inter1", rulebox.load_cache(site_cache))
+        self.assertIn("inter1", rulebox.load_cache(site_cache))
 
         # Another channel on the same site reuses the intermediate cache.
         other_rows = [["Imp1", "Rule", "Inter1", "Main Source"]]
@@ -656,7 +813,7 @@ class RuleBoxApplyTests(unittest.TestCase):
         other.has_export = False
         with mock.patch.object(
             rulebox.focus,
-            "fetch_pages",
+            "iter_requests",
             side_effect=AssertionError("site intermediate cache should be reused"),
         ):
             rulebox.apply_one(
@@ -665,6 +822,88 @@ class RuleBoxApplyTests(unittest.TestCase):
                 self.auth,
             )
         self.assertEqual([b.box_id for b in other.ruleboxes], ["11"])
+
+    def test_export_bonus_cache_matches_intermediate_attr_case(self) -> None:
+        rows = [["Imp1", "Rule", "inter1", "ExpRule", "Exp1", "Main Source"]]
+        html_path = self._write_html("Exp1")
+        page = focus_page(
+            make_ul("dataflow-ul-input", [make_box("11")]),
+            column_title("Inter1", "Intermediate Column"),
+            make_ul("dataflow-ul-output", [make_box("22")]),
+            column_title("Exp1"),
+        )
+        opts = self._opts(rulebox_stages=("export", "intermediate"))
+        seen: list[list[tuple[str, str]]] = []
+
+        def fake_pages(targets, *a, **k):
+            seen.append([(r.target.stage, r.target.attr) for r in targets])
+            return [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(targets)]
+
+        with mock.patch.object(rulebox.focus, "iter_requests", side_effect=fake_pages):
+            result = self._result(rows, html_path)
+            rulebox.apply_one(result, opts, self.auth)
+
+        # The bonus intermediate boxes title "Inter1" satisfy target "inter1"
+        # without a second intermediate request.
+        self.assertEqual(seen, [[("export", "Exp1")]])
+        self.assertEqual([b.box_id for b in result.ruleboxes], ["11", "22"])
+        site_cache = rulebox.intermediate_cache_path(opts.rulebox_cache_dir, "100")
+        self.assertIn("inter1", rulebox.load_cache(site_cache))
+
+    def test_intermediate_cache_loaded_from_legacy_mixed_case_keys(self) -> None:
+        box = rulebox.RuleBox(
+            stage="intermediate",
+            attribute="Inter",
+            order=1,
+            box_id="31",
+            pid="",
+            title="t",
+            paused=False,
+            segments=(),
+            schedule="",
+            tags=(),
+            groups=(),
+            params=(),
+        )
+        opts = self._opts(rulebox_stages=("intermediate",))
+        cache_path = rulebox.intermediate_cache_path(opts.rulebox_cache_dir, "100")
+        rulebox.save_cache(cache_path, {"Inter": [box]})
+
+        rows = [["Imp", "Rule", "INTER", "Main Source"]]
+        result = self._result(rows)
+        result.has_export = False
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=AssertionError("legacy cache should match case-insensitively"),
+        ):
+            rulebox.apply_one(result, opts, self.auth)
+        self.assertEqual([b.box_id for b in result.ruleboxes], ["31"])
+
+    def test_intermediate_pending_dedups_attr_case_variants(self) -> None:
+        rows_upper = [["Imp", "Rule", "Inter", "Main Source"]]
+        rows_lower = [["Imp", "Rule", "inter", "Main Source"]]
+        r1 = self._result(rows_upper, channel_id="600")
+        r2 = self._result(rows_lower, channel_id="601")
+        r1.has_export = False
+        r2.has_export = False
+        opts = self._opts(rulebox_stages=("intermediate",))
+        page = focus_page(
+            make_ul("dataflow-ul-input", [make_box("77")]),
+            column_title("Inter", "Intermediate Column"),
+        )
+        seen: list[list[tuple[str, str]]] = []
+
+        def fake_fetch(requests, *args, **kwargs):
+            seen.append([(r.target.stage, r.target.attr) for r in requests])
+            return [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(requests)]
+
+        with mock.patch.object(rulebox.focus, "iter_requests", side_effect=fake_fetch):
+            rulebox.apply_many([r1, r2], opts, self.auth)
+
+        self.assertEqual(seen, [[("intermediate", "Inter")]])
+        self.assertEqual([b.box_id for b in r1.ruleboxes], ["77"])
+        self.assertEqual([b.box_id for b in r2.ruleboxes], ["77"])
 
     def test_intermediate_only_fetches_missing_targets(self) -> None:
         rows = [["Imp", "Rule", "Inter", "Main Source"]]
@@ -677,10 +916,8 @@ class RuleBoxApplyTests(unittest.TestCase):
         result.has_export = False
         with mock.patch.object(
             rulebox.focus,
-            "fetch_pages",
-            side_effect=lambda targets, *a, **k: [
-                focus.FocusPage(t, html=page) for t in targets
-            ],
+            "iter_requests",
+            side_effect=lambda targets, *a, **k: [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(targets)],
         ) as fetch:
             rulebox.apply_one(result, opts, self.auth)
         self.assertEqual(fetch.call_count, 1)
@@ -721,7 +958,7 @@ class RuleBoxApplyTests(unittest.TestCase):
         result.has_export = False
         with mock.patch.object(
             rulebox.focus,
-            "fetch_pages",
+            "iter_requests",
             side_effect=AssertionError("all targets cached"),
         ):
             rulebox.apply_one(result, opts, self.auth)
@@ -734,17 +971,271 @@ class RuleBoxApplyTests(unittest.TestCase):
         result = self._result([["Imp", "Rule", "Inter", "Main Source"]])
         result.has_export = False
         with mock.patch.object(
-            rulebox.focus, "fetch_pages", side_effect=AssertionError("no stages")
+            rulebox.focus, "iter_requests", side_effect=AssertionError("no stages")
         ):
             rulebox.apply_one(result, self._opts(rulebox_stages=()), self.auth)
         self.assertEqual(result.ruleboxes, [])
+
+    def test_apply_many_dedups_intermediate_across_same_site_feeds(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "Main Source"]]
+        r1 = self._result(rows, channel_id="600")
+        r2 = self._result(rows, channel_id="601")
+        r1.has_export = False
+        r2.has_export = False
+        opts = self._opts(rulebox_stages=("intermediate",))
+        page = focus_page(
+            make_ul("dataflow-ul-input", [make_box("77")]),
+            column_title("Inter", "Intermediate Column"),
+        )
+        seen: list[list[tuple[str, str, str]]] = []
+        events: list[tuple[int, int, int, int, str]] = []
+
+        def fake_fetch(requests, *args, **kwargs):
+            seen.append(
+                [
+                    (r.target.stage, r.target.attr, r.channel_id)
+                    for r in requests
+                ]
+            )
+            on_progress = kwargs.get("on_progress")
+            if on_progress:
+                for i in range(len(requests)):
+                    on_progress(i + 1, len(requests))
+            return [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(requests)]
+
+        with mock.patch.object(
+            rulebox.focus, "iter_requests", side_effect=fake_fetch
+        ):
+            rulebox.apply_many(
+                [r1, r2],
+                opts,
+                self.auth,
+                progress=lambda *args: events.append(args),
+            )
+
+        self.assertEqual(
+            seen, [[("intermediate", "Inter", "600")]]
+        )
+        self.assertEqual([b.box_id for b in r1.ruleboxes], ["77"])
+        self.assertEqual([b.box_id for b in r2.ruleboxes], ["77"])
+        self.assertEqual(events[-1][:4], (2, 2, 1, 1))
+        self.assertEqual(
+            sum(
+                1
+                for event in events
+                if "box(es) for Channel" in event[4]
+            ),
+            2,
+        )
+        self.assertTrue(
+            any("1 intermediate page(s) to fetch" in e[4] for e in events)
+        )
+
+    def test_export_requests_remain_per_channel(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]
+        html1 = self._write_html_for("600", "ExpAttr")
+        html2 = self._write_html_for("601", "ExpAttr")
+        page = focus_page(
+            make_ul("dataflow-ul-output", [make_box("88")]),
+            column_title("ExpAttr"),
+        )
+        seen: list[list[tuple[str, str, str]]] = []
+
+        def fake_fetch(requests, *args, **kwargs):
+            seen.append(
+                [
+                    (r.target.stage, r.target.attr, r.channel_id)
+                    for r in requests
+                ]
+            )
+            return [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(requests)]
+
+        r1 = self._result(rows, html1, channel_id="600")
+        r2 = self._result(rows, html2, channel_id="601")
+        opts = self._opts(rulebox_stages=("export",))
+        with mock.patch.object(
+            rulebox.focus, "iter_requests", side_effect=fake_fetch
+        ):
+            rulebox.apply_many([r1, r2], opts, self.auth)
+
+        self.assertEqual(
+            seen,
+            [[("export", "ExpAttr", "600"), ("export", "ExpAttr", "601")]],
+        )
+        self.assertEqual([b.box_id for b in r1.ruleboxes], ["88"])
+        self.assertEqual([b.box_id for b in r2.ruleboxes], ["88"])
+
+    def test_empty_intermediate_page_is_skipped_by_short_term_cache(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "Main Source"]]
+        opts = self._opts(rulebox_stages=("intermediate",))
+        r1 = self._result(rows)
+        r1.has_export = False
+
+        def empty_fetch(requests, *args, **kwargs):
+            return [(i, r, focus.FocusPage(r.target, html="<html>no list</html>")) for i, r in enumerate(requests)]
+
+        out1 = io.StringIO()
+        with mock.patch.object(
+            rulebox.focus, "iter_requests", side_effect=empty_fetch
+        ) as fetch1:
+            with contextlib.redirect_stdout(out1):
+                rulebox.apply_one(r1, opts, self.auth)
+        self.assertEqual(fetch1.call_count, 1)
+        self.assertIn("no rulebox list containers", out1.getvalue())
+        self.assertIn("not cached", out1.getvalue())
+        self.assertEqual(r1.ruleboxes, [])
+        self.assertEqual(r1.empty_ruleboxes, {("intermediate", "inter")})
+
+        r2 = self._result(rows, channel_id="601")
+        r2.has_export = False
+        out2 = io.StringIO()
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=AssertionError("recent empty page should be skipped"),
+        ) as fetch2:
+            with contextlib.redirect_stdout(out2):
+                rulebox.apply_one(r2, opts, self.auth)
+        self.assertEqual(fetch2.call_count, 0)
+        self.assertIn("skipped 1 intermediate page", out2.getvalue())
+        self.assertIn("1 page(s) failed", out2.getvalue())
+        self.assertEqual(r2.ruleboxes, [])
+        self.assertEqual(r2.empty_ruleboxes, {("intermediate", "inter")})
+
+        # --refresh bypasses the short-term negative cache.
+        r3 = self._result(rows, channel_id="602")
+        r3.has_export = False
+        with mock.patch.object(
+            rulebox.focus, "iter_requests", side_effect=empty_fetch
+        ) as fetch3:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rulebox.apply_one(
+                    r3,
+                    self._opts(rulebox_stages=("intermediate",), refresh=True),
+                    self.auth,
+                )
+        self.assertEqual(fetch3.call_count, 1)
+
+    def test_confirmed_empty_targets_are_recorded_for_error_connection(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]
+        opts = self._opts(rulebox_stages=("export", "intermediate"))
+        result = self._result(rows, self._write_html("ExpAttr"))
+
+        def empty_fetch(requests, *args, **kwargs):
+            return [
+                (i, r, focus.FocusPage(r.target, html="<html>no list</html>"))
+                for i, r in enumerate(requests)
+            ]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(
+                rulebox.focus, "iter_requests", side_effect=empty_fetch
+            ):
+                rulebox.apply_one(result, opts, self.auth)
+        self.assertEqual(
+            result.empty_ruleboxes,
+            {("export", "expattr"), ("intermediate", "inter")},
+        )
+
+    def test_fetch_errors_do_not_mark_error_connection(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "Main Source"]]
+        opts = self._opts(rulebox_stages=("intermediate",))
+        result = self._result(rows)
+        result.has_export = False
+
+        def failing_fetch(requests, *args, **kwargs):
+            return [
+                (i, r, focus.FocusPage(r.target, error="HTTP 500"))
+                for i, r in enumerate(requests)
+            ]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(
+                rulebox.focus, "iter_requests", side_effect=failing_fetch
+            ):
+                rulebox.apply_one(result, opts, self.auth)
+        self.assertEqual(result.empty_ruleboxes, set())
+
+    def test_empty_intermediate_result_persists_across_runs(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "Main Source"]]
+        opts = self._opts(rulebox_stages=("intermediate",))
+        site_cache = rulebox.intermediate_cache_path(
+            opts.rulebox_cache_dir, "100"
+        )
+        sidecar = site_cache.with_name("site_100.empty.json")
+
+        def empty_fetch(requests, *args, **kwargs):
+            return [(i, r, focus.FocusPage(r.target, html="<html>no list</html>")) for i, r in enumerate(requests)]
+
+        r1 = self._result(rows)
+        r1.has_export = False
+        with mock.patch.object(
+            rulebox.focus, "iter_requests", side_effect=empty_fetch
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rulebox.apply_one(r1, opts, self.auth)
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertIn("inter", data["entries"])
+
+        # A fresh process (empty in-memory cache) skips the page thanks to
+        # the persisted sidecar, even for another feed on the same site and
+        # an attribute name with different casing.
+        rulebox.reset_negative_cache()
+        rows_lower = [["Imp", "Rule", "inter", "Main Source"]]
+        r2 = self._result(rows_lower, channel_id="601")
+        r2.has_export = False
+        out2 = io.StringIO()
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=AssertionError("persisted empty page should be skipped"),
+        ) as fetch2:
+            with contextlib.redirect_stdout(out2):
+                rulebox.apply_one(r2, opts, self.auth)
+        self.assertEqual(fetch2.call_count, 0)
+        self.assertIn("skipped 1 intermediate page", out2.getvalue())
+        self.assertEqual(r2.ruleboxes, [])
+
+        # A successful --refresh result clears the sidecar entry and is
+        # reused from the normal cache afterwards, regardless of attr case.
+        page = focus_page(
+            make_ul("dataflow-ul-input", [make_box("77")]),
+            column_title("Inter", "Intermediate Column"),
+        )
+        r3 = self._result(rows_lower, channel_id="602")
+        r3.has_export = False
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=lambda reqs, *a, **k: [(i, r, focus.FocusPage(r.target, html=page)) for i, r in enumerate(reqs)],
+        ) as fetch3:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rulebox.apply_one(
+                    r3,
+                    self._opts(rulebox_stages=("intermediate",), refresh=True),
+                    self.auth,
+                )
+        self.assertEqual(fetch3.call_count, 1)
+        self.assertEqual([b.box_id for b in r3.ruleboxes], ["77"])
+        self.assertFalse(sidecar.exists())
+
+        r4 = self._result(rows, channel_id="603")
+        r4.has_export = False
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=AssertionError("parsed cache should be reused"),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rulebox.apply_one(r4, opts, self.auth)
+        self.assertEqual([b.box_id for b in r4.ruleboxes], ["77"])
 
     def test_no_targets_logs_and_skips_network(self) -> None:
         result = self._result([["Imp", "", "Inter", "Main Source"]])
         result.has_export = False
         out = io.StringIO()
         with mock.patch.object(
-            rulebox.focus, "fetch_pages", side_effect=AssertionError("no targets")
+            rulebox.focus, "iter_requests", side_effect=AssertionError("no targets")
         ):
             with contextlib.redirect_stdout(out):
                 rulebox.apply_one(

@@ -183,6 +183,29 @@ def _on_progress(done: int, total: int, sel: Selection, status: str) -> None:
     )
 
 
+_rulebox_progress_bucket = -1
+
+
+def _on_rulebox_progress(
+    done_feeds: int,
+    total_feeds: int,
+    done_requests: int,
+    total_requests: int,
+    message: str,
+) -> None:
+    # Non-empty messages are printed by core.rulebox itself; only emit
+    # throttled counter lines for the progress-only callbacks.
+    global _rulebox_progress_bucket
+    if not message and total_requests > 0:
+        bucket = int(done_requests * 100 / total_requests) // 10
+        if bucket > _rulebox_progress_bucket:
+            _rulebox_progress_bucket = bucket
+            print(
+                f"[rulebox] {done_requests}/{total_requests} requests "
+                f"({done_feeds}/{total_feeds} feeds)"
+            )
+
+
 def _on_result(result) -> None:
     sel = result.selection
     if result.error:
@@ -210,6 +233,8 @@ def run(opts: PipelineOptions | None = None) -> int:
         3  total failure (no channel succeeded)
     """
     opts = opts or PipelineOptions()
+    global _rulebox_progress_bucket
+    _rulebox_progress_bucket = -1
 
     # -- credentials ----------------------------------------------------
     try:
@@ -269,6 +294,7 @@ def run(opts: PipelineOptions | None = None) -> int:
             on_stage=_on_stage,
             on_progress=_on_progress,
             on_result=_on_result,
+            on_rulebox_progress=_on_rulebox_progress,
         )
     except pipeline.PipelineError as exc:
         print(f"[ERROR] {redact_token(str(exc))}", file=sys.stderr)

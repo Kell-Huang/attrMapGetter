@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
 from . import fetcher, parser, reporter, rulebox, twig
 from .models import DEFAULT_AUTH_FILE, ChannelResult, PipelineOptions, Selection
-from .settings import section
 
 STAGE_FETCHING = "fetching"
 STAGE_PARSING = "parsing"
@@ -17,6 +15,8 @@ STAGE_DONE = "done"
 StageFn = Callable[[str], None]
 ProgressFn = Callable[[int, int, Selection, str], None]
 ResultFn = Callable[[ChannelResult], None]
+# (done_feeds, total_feeds, done_requests, total_requests, message)
+RuleboxProgressFn = Callable[[int, int, int, int, str], None]
 
 
 class PipelineError(Exception):
@@ -30,6 +30,7 @@ def run(
     on_stage: StageFn | None = None,
     on_progress: ProgressFn | None = None,
     on_result: ResultFn | None = None,
+    on_rulebox_progress: RuleboxProgressFn | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[list[ChannelResult], list[Path]]:
     """
@@ -84,7 +85,13 @@ def run(
     # -- rulebox details -------------------------------------------------
     # Additive sheet in the channel report; also inside the parsing stage.
     if opts.rulebox_stages:
-        _run_rulebox(selections, results_by_cid, opts, cancel_event)
+        _run_rulebox(
+            selections,
+            results_by_cid,
+            opts,
+            cancel_event,
+            on_rulebox_progress,
+        )
 
     # -- write -----------------------------------------------------------
     if on_stage:
@@ -237,15 +244,16 @@ def _run_rulebox(
     results_by_cid: dict[str, ChannelResult],
     opts: PipelineOptions,
     cancel_event: threading.Event | None,
+    on_rulebox_progress: RuleboxProgressFn | None = None,
 ) -> None:
     """
-    Retrieve applied rulebox details for each successful channel.
+    Retrieve applied rulebox details for successful channels in one batch.
 
-    Channels run concurrently, but the actual HTTP concurrency and pacing are
-    capped process-wide by core.focus (session pool + request gate), so this
-    fills idle slots between channels without raising the overall request
-    rate. Additive: failures are logged inside rulebox.apply_one and the
-    channel report is still written without the extra sheet.
+    ``rulebox.apply_many`` plans all export requests (per channel) and all
+    intermediate requests (deduplicated per site across channels), then
+    fetches them through the shared focus request gate. Additive: failures
+    are logged inside rulebox and the channel report is still written
+    without the extra sheet.
     """
     auth_file = DEFAULT_AUTH_FILE
     runnable: list[ChannelResult] = []
@@ -259,29 +267,13 @@ def _run_rulebox(
     if not runnable:
         return
 
-    configured = int(section("http").get("rulebox_channel_workers", 4))
-    worker_count = max(1, min(configured, len(runnable)))
-    if worker_count == 1:
-        for res in runnable:
-            if _is_cancelled(cancel_event):
-                return
-            rulebox.apply_one(res, opts, auth_file, cancel_event)
-        return
-
-    with ThreadPoolExecutor(max_workers=worker_count) as pool:
-        futures = [
-            pool.submit(rulebox.apply_one, res, opts, auth_file, cancel_event)
-            for res in runnable
-        ]
-        for fut, res in zip(futures, runnable):
-            try:
-                fut.result()
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"[WARN] rulebox enrichment skipped for "
-                    f"{res.selection.channel_name}: "
-                    f"{type(exc).__name__}: {exc}"
-                )
+    rulebox.apply_many(
+        runnable,
+        opts,
+        auth_file,
+        cancel_event=cancel_event,
+        progress=on_rulebox_progress,
+    )
 
 
 def _is_cancelled(cancel_event: threading.Event | None) -> bool:

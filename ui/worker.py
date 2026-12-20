@@ -18,11 +18,14 @@ class PipelineWorker(QThread):
                                     "writing", "done"
         progress(int, int, object, str)
                                     (done, total, Selection, status)
+        rulebox_progress(int, int, int, int, str)
+                                    (done_feeds, total_feeds,
+                                     done_requests, total_requests, message)
         result_ready(object)        a ChannelResult, once per selection
         succeeded(object, object)   (list[ChannelResult], list[Path])
                                     list[Path] is the written report paths:
-                                    per-channel reports (in project
-                                    subfolders) plus the Ruleboxes summary
+                                    per-channel reports (in project/site
+                                    or project subfolders) plus the Ruleboxes summary
                                     workbook at the reports root when
                                     present; _errors.xlsx is NOT included
                                     (locate it via opts.report_dir).
@@ -45,6 +48,7 @@ class PipelineWorker(QThread):
 
     stage_changed = Signal(str)
     progress = Signal(int, int, object, str)
+    rulebox_progress = Signal(int, int, int, int, str)
     result_ready = Signal(object)
     succeeded = Signal(object, object)
     failed = Signal(str)
@@ -83,6 +87,7 @@ class PipelineWorker(QThread):
                 on_stage=self._emit_stage,
                 on_progress=self._emit_progress,
                 on_result=self._emit_result,
+                on_rulebox_progress=self._emit_rulebox_progress,
                 cancel_event=self._cancel_event,
             )
         except pipeline.PipelineError as exc:
@@ -105,6 +110,22 @@ class PipelineWorker(QThread):
         status: str,
     ) -> None:
         self.progress.emit(done, total, sel, status)
+
+    def _emit_rulebox_progress(
+        self,
+        done_feeds: int,
+        total_feeds: int,
+        done_requests: int,
+        total_requests: int,
+        message: str,
+    ) -> None:
+        self.rulebox_progress.emit(
+            done_feeds,
+            total_feeds,
+            done_requests,
+            total_requests,
+            message,
+        )
 
     def _emit_result(self, res: ChannelResult) -> None:
         self.result_ready.emit(res)

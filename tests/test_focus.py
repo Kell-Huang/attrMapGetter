@@ -40,6 +40,26 @@ class FocusHelpersTests(unittest.TestCase):
         )
         self.assertEqual(focus.export_field_ids(""), {})
 
+    def test_cookie_snapshot_is_stored_ignored_by_equality_and_repr(self) -> None:
+        import requests
+
+        session = requests.Session()
+        session.cookies.set(
+            "PHPSESSID", "abc", domain="dataflow.productsup.com", path="/"
+        )
+        snapshot = focus._cookie_snapshot(session)
+        self.assertEqual(
+            snapshot, (("PHPSESSID", "abc", "dataflow.productsup.com", "/"),)
+        )
+        target = focus.FocusTarget("export", "Attr", "c:1")
+        plain = focus.FocusPage(target, html="<html></html>")
+        with_cookies = focus.FocusPage(
+            target, html="<html></html>", cookies=snapshot
+        )
+        self.assertEqual(plain, with_cookies)
+        self.assertNotIn("abc", repr(with_cookies))
+        self.assertEqual(with_cookies.cookies, snapshot)
+
     def test_focus_page_ok(self) -> None:
         target = focus.FocusTarget("export", "Attr", "c:1")
         self.assertTrue(focus.FocusPage(target, html="<html></html>").ok)

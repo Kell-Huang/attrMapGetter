@@ -475,8 +475,8 @@ class AttrMapGetterWindow(QMainWindow):
         self._refresh_check.setToolTip(
             "When checked, cached overview HTML is re-fetched and the Twig "
             "(intermediate + export) and rulebox (intermediate + export + "
-            "cached empty results) caches are ignored and rebuilt. Leave "
-            "unchecked to reuse all caches."
+            "cached empty results + list names) caches are ignored and "
+            "rebuilt. Leave unchecked to reuse all caches."
         )
 
         self._group_site_check = QCheckBox(

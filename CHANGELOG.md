@@ -9,6 +9,21 @@ the GUI header.
 
 ### Added
 
+- Rulebox database-backed selects (`<select class="list-from-db"
+  set="...">`, e.g. **Negative Blacklist** / **Blacklist Entire Word**)
+  now render the list **name** instead of the raw id in rulebox details
+  (per-channel reports, summary and Site Rule Mapping). Names come from
+  the dataflow `POST /action/get-columns` response, which returns every
+  list of the site at once; the mapping is cached per site at
+  `output/cache/rulebox/lists/site_{site_id}.json` and never expires.
+  One request per site (single-flight per-site lock; `--refresh` forces a
+  refetch; clearing the Rulebox cache deletes it too; a missing id is
+  refreshed once during a live run). Requests reuse the `pu_auth.json`
+  session, the focus page's CSRF token and its rotated session-cookie
+  snapshot; any failure logs one warning and falls back to the raw id.
+  Rulebox caches keep raw ids (only the displayed copy is rewritten), so
+  renames are picked up after refresh. Existing rulebox caches lack the
+  `db_list` marker and keep showing ids until refreshed/cleared once.
 - **Site Rule Mapping Only** GUI option (Options card, off by default,
   remembered in `config/ui_state.ini` as `options/site_rule_mapping_only`,
   no CLI flag): writes one site-level workbook

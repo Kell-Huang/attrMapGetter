@@ -22,12 +22,12 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-from . import focus
+from . import focus, rulebox_lists
 from .focus import STAGE_EXPORT, STAGE_INTERMEDIATE
 from .models import ChannelResult, PipelineOptions
 
@@ -92,6 +92,7 @@ class _Selectors:
     CLASS_TITLE_BAR = "title-bar"
     CLASS_TITLE = "title"
     CLASS_FORM = "form"
+    CLASS_LIST_FROM_DB = "list-from-db"
     CLASS_SEGMENTS_CONTAINER = "segments-container"
     CLASS_SEGMENT = "segment"
     CLASS_SCHEDULING_CONTAINER = "box-scheduling-container"
@@ -148,6 +149,10 @@ class RuleBoxParam:
     kind: str
     value: str
     options: tuple[str, ...] = ()
+    # Database-backed select source ("blacklist" for list-from-db). Value
+    # keeps the raw list id so cache stays rename-safe; report display
+    # resolves the name via core.rulebox_lists.
+    db_list: str = ""
 
 
 @dataclass
@@ -192,6 +197,7 @@ class RuleBox:
                     "kind": p.kind,
                     "value": p.value,
                     "options": list(p.options),
+                    **({"db_list": p.db_list} if p.db_list else {}),
                 }
                 for p in self.params
             ],
@@ -212,6 +218,7 @@ class RuleBox:
                     kind=str(raw.get("kind") or "text"),
                     value=str(raw.get("value") or ""),
                     options=tuple(str(o) for o in (raw.get("options") or [])),
+                    db_list=str(raw.get("db_list") or ""),
                 )
             )
         try:
@@ -723,8 +730,11 @@ def _parse_params(li: _Node) -> tuple[RuleBoxParam, ...]:
             continue
 
         options: tuple[str, ...] = ()
+        db_list = ""
         if node.tag == "select":
             kind = "select"
+            if _Selectors.CLASS_LIST_FROM_DB in node.classes():
+                db_list = "blacklist"
             raw_options: list[tuple[str, str, bool]] = []
             for opt in node.iter():
                 if opt.tag != "option":
@@ -769,6 +779,7 @@ def _parse_params(li: _Node) -> tuple[RuleBoxParam, ...]:
                 kind=kind,
                 value=value,
                 options=options,
+                db_list=db_list,
             )
         )
     return tuple(params)
@@ -1524,6 +1535,110 @@ def _iter_fetched_pages(
             reporter.emit()
 
 
+def _prefetch_list_names(
+    parsed: list[RuleBox],
+    *,
+    request: focus.FocusRequest,
+    page: focus.FocusPage,
+    cache_dir: Path,
+    auth_file: Path,
+    refresh: bool,
+    attempted_sites: set[str],
+    cancel_event: threading.Event | None,
+) -> None:
+    """Fetch the site list-name map right when a DB-list page is parsed.
+
+    Using the page's own CSRF token and session-cookie snapshot avoids
+    staleness from later requests (the focus response rotates PHPSESSID).
+    """
+    db_params = [
+        p for box in parsed for p in box.params if p.db_list and p.value.strip()
+    ]
+    if not db_params:
+        return
+    site_id = str(request.site_id)
+    if site_id in attempted_sites:
+        return
+    path = rulebox_lists.lists_cache_path(cache_dir, site_id)
+    mapping = rulebox_lists.get_cached_lists(path)
+    needed = {p.value.strip() for p in db_params}
+    if (
+        mapping is not None
+        and not refresh
+        and all(item in mapping for item in needed)
+    ):
+        return
+    token = rulebox_lists.extract_csrf_token(page.html or "")
+    if not token:
+        return
+    try:
+        referer = focus.focus_url(
+            request.site_id,
+            request.channel_id,
+            request.target.stage,
+            request.target.url_id,
+        )
+    except ValueError:
+        return
+    attempted_sites.add(site_id)
+    rulebox_lists.ensure_lists(
+        path,
+        site_id,
+        channel_id=str(request.channel_id),
+        token=token,
+        referer_url=referer,
+        auth_file=auth_file,
+        refresh=refresh,
+        needed_ids=needed,
+        cookies=tuple(page.cookies),
+        cancel_event=cancel_event,
+    )
+
+
+def _resolve_list_names(
+    boxes: list[RuleBox],
+    *,
+    site_id: str,
+    cache_dir: Path,
+) -> list[RuleBox]:
+    """Replace db-list ids with cached names on a display copy of boxes.
+
+    Cached rulebox boxes keep their raw list ids; only the copies attached
+    to results are rewritten so renames can be picked up on later runs.
+    """
+    db_params = [
+        p for box in boxes for p in box.params if p.db_list and p.value.strip()
+    ]
+    if not db_params:
+        return boxes
+    path = rulebox_lists.lists_cache_path(cache_dir, site_id)
+    mapping = rulebox_lists.get_cached_lists(path)
+    if not mapping:
+        return boxes
+
+    out: list[RuleBox] = []
+    for box in boxes:
+        changed = False
+        params: list[RuleBoxParam] = []
+        for param in box.params:
+            raw_id = param.value.strip()
+            info = mapping.get(raw_id) if param.db_list and raw_id else None
+            name = (
+                str(info.get("name") or "").strip()
+                if isinstance(info, dict)
+                else ""
+            )
+            if name and name != param.value:
+                params.append(replace(param, value=name))
+                changed = True
+            else:
+                params.append(param)
+        out.append(
+            replace(box, params=tuple(params)) if changed else box
+        )
+    return out
+
+
 def _apply_many_locked(
     results: list[ChannelResult],
     opts: PipelineOptions,
@@ -1567,6 +1682,7 @@ def _apply_many_locked(
     site_inter_caches: dict[str, dict[str, list[RuleBox]]] = {}
     site_inter_updates: dict[str, dict[str, list[RuleBox]]] = {}
     site_inter_dirty: set[str] = set()
+    list_fetch_attempted: set[str] = set()
     entries: list[dict[str, object]] = []
 
     # -- plan: collect targets and load caches --------------------------
@@ -1730,6 +1846,16 @@ def _apply_many_locked(
                 fallback_stage=target.stage,
                 fallback_attr=target.attr,
             )
+            _prefetch_list_names(
+                parsed,
+                request=request,
+                page=page,
+                cache_dir=cache_dir,
+                auth_file=auth_file,
+                refresh=bool(opts.refresh),
+                attempted_sites=list_fetch_attempted,
+                cancel_event=cancel_event,
+            )
             export_boxes = _boxes_for_target(
                 parsed, STAGE_EXPORT, target.attr
             )
@@ -1877,6 +2003,16 @@ def _apply_many_locked(
                 fallback_stage=target.stage,
                 fallback_attr=target.attr,
             )
+            _prefetch_list_names(
+                parsed,
+                request=request,
+                page=page,
+                cache_dir=cache_dir,
+                auth_file=auth_file,
+                refresh=bool(opts.refresh),
+                attempted_sites=list_fetch_attempted,
+                cancel_event=cancel_event,
+            )
             inter_boxes = _boxes_for_target(
                 parsed, STAGE_INTERMEDIATE, target.attr
             )
@@ -1937,6 +2073,11 @@ def _apply_many_locked(
             )
         )
         if collected:
+            collected = _resolve_list_names(
+                collected,
+                site_id=str(site_id),
+                cache_dir=cache_dir,
+            )
             res.ruleboxes = collected
 
         empty_attrs = getattr(res, "empty_ruleboxes", None)

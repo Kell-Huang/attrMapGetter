@@ -130,6 +130,10 @@ Playwright dependency).
 │     pages per site; skips recently-empty intermediate pages briefly  │
 │   - reports feed/request progress to the UI                          │
 │                                                                      │
+│ core/rulebox_lists.py             Per-site DB list-name cache        │
+│   - caches POST action/get-columns blacklist names per site          │
+│   - resolves list-from-db ids for report display (no expiry)         │
+│                                                                      │
 │ core/reporter.py                  openpyxl                           │
 │   - one .xlsx per successful channel                                 │
 │   - adds a Ruleboxes sheet when rulebox details were fetched         │
@@ -182,6 +186,7 @@ attrMapGetter/
 │   ├── parser.py             Thin wrapper around attInvestigator
 │   ├── twig.py               Text Template reference resolver
 │   ├── rulebox.py            Applied rulebox parser + cache
+│   ├── rulebox_lists.py      Per-site DB list-name cache
 │   ├── reporter.py           Excel report writer
 │   ├── site_mapping.py       Site Rule Mapping Only report writer
 │   ├── version.py            Single source of truth for APP_NAME / APP_VERSION
@@ -236,9 +241,10 @@ attrMapGetter/
     │   │   └── intermediate/site_{site_id}.json Intermediate-stage Twig cache (per site)
     │   └── rulebox/
     │       ├── export/{channel_id}.json       Export-stage rulebox cache
-    │       └── intermediate/
-    │           ├── site_{site_id}.json        Intermediate-stage cache
-    │           └── site_{site_id}.empty.json  Recently empty intermediate pages (24h TTL)
+    │       ├── intermediate/
+    │       │   ├── site_{site_id}.json        Intermediate-stage cache
+    │       │   └── site_{site_id}.empty.json  Recently empty intermediate pages (24h TTL)
+    │       └── lists/site_{site_id}.json      Database list names cache (no expiry)
     └── reports/
         ├── {project}/{site}/{name}__{timestamp}.xlsx Per-channel (default layout;
         │                                             {project}/{name}__... when
@@ -472,8 +478,9 @@ serves the web app shell, not the REST API).
   that spells out what will be deleted; reports are never touched and
   the Clear button is disabled while a pipeline or channel fetch is
   running (and clearing the rulebox cache also drops the in-process
-  empty-result cache). **Reload config** re-reads `config/settings.json`
-  at runtime (see Configuration).
+  empty-result and list-name caches; list names are fetched once per
+  site from `POST /action/get-columns` and never expire). **Reload config**
+  re-reads `config/settings.json` at runtime (see Configuration).
 - Session expiry precheck: the GUI logs the remaining dataflow session
   cookie minutes at startup and after login and shows them in the
   **Login** button tooltip. Starting a run when the cookie is expired or

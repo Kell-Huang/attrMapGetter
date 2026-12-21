@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from core import focus, rulebox
+from core import focus, rulebox, rulebox_lists
 from core.models import ChannelResult, PipelineOptions
 from tests import make_selection
 
@@ -545,6 +545,53 @@ class RuleBoxTargetTests(unittest.TestCase):
         self.assertEqual(rulebox.row_position_map(None), {})
 
 
+class DbListParamTests(unittest.TestCase):
+    def test_list_from_db_param_marked_and_roundtrips(self) -> None:
+        form = (
+            "<table><tr><td>Negative Blacklist</td><td>"
+            '<select name="list" class="process-input list-from-db" '
+            'set="90156"></select>'
+            "</td></tr></table>"
+        )
+        html = focus_page(
+            make_ul(
+                "dataflow-ul-output",
+                [make_box("9", form_html=form)],
+            ),
+            column_title("ExpAttr"),
+        )
+        box = rulebox.parse_focus_page(html)[0]
+        param = box.params[0]
+        self.assertEqual(param.kind, "select")
+        self.assertEqual(param.value, "90156")
+        self.assertEqual(param.options, ())
+        self.assertEqual(param.db_list, "blacklist")
+        serialized = box.to_dict()
+        self.assertEqual(serialized["params"][0]["db_list"], "blacklist")
+        loaded = rulebox.RuleBox.from_dict(serialized)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.params[0], param)
+
+        plain_form = (
+            "<table><tr><td>Mode</td><td>"
+            '<select name="mode" class="process-input">'
+            '<option value="first">First</option></select>'
+            "</td></tr></table>"
+        )
+        plain_html = focus_page(
+            make_ul(
+                "dataflow-ul-output",
+                [make_box("9", form_html=plain_form)],
+            ),
+            column_title("ExpAttr"),
+        )
+        plain = rulebox.parse_focus_page(plain_html)[0].params[0]
+        self.assertEqual(plain.db_list, "")
+        self.assertNotIn("db_list", rulebox.RuleBox.from_dict(
+            rulebox.parse_focus_page(plain_html)[0].to_dict()
+        ).to_dict()["params"][0])
+
+
 class RuleBoxCacheTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="amg_rulebox_cache_"))
@@ -769,6 +816,157 @@ class RuleBoxApplyTests(unittest.TestCase):
         ) as fetch2:
             rulebox.apply_one(refreshed_result, self._opts(rulebox_stages=("export",), refresh=True), self.auth)
         self.assertEqual(fetch2.call_count, 1)
+
+    def test_db_list_param_resolves_name_and_keeps_cache_raw(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]
+        html_path = self._write_html("ExpAttr")
+        form = (
+            "<table><tr><td>Negative Blacklist</td><td>"
+            '<select name="list" class="process-input list-from-db" '
+            'set="90156"></select>'
+            "</td></tr></table>"
+        )
+        page = focus_page(
+            make_ul(
+                "dataflow-ul-output",
+                [make_box("9", form_html=form)],
+            ),
+            column_title("ExpAttr"),
+        )
+        opts = self._opts(rulebox_stages=("export",))
+        lists_path = rulebox_lists.lists_cache_path(
+            opts.rulebox_cache_dir, "100"
+        )
+        rulebox_lists.save_lists(
+            lists_path,
+            "100",
+            {"90156": {"name": "Own_Factory_SKU", "deleted": False}},
+        )
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=lambda targets, *a, **k: [
+                (i, r, focus.FocusPage(r.target, html=page))
+                for i, r in enumerate(targets)
+            ],
+        ):
+            result = self._result(rows, html_path)
+            rulebox.apply_one(result, opts, self.auth)
+
+        param = next(p for p in result.ruleboxes[0].params if p.db_list)
+        self.assertEqual(param.value, "Own_Factory_SKU")
+        self.assertEqual(param.label, "Negative Blacklist")
+        raw = json.loads(
+            rulebox.export_cache_path(opts.rulebox_cache_dir, "600").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(raw["ExpAttr"][0]["params"][0]["value"], "90156")
+        self.assertEqual(
+            raw["ExpAttr"][0]["params"][0]["db_list"], "blacklist"
+        )
+
+        # Cached ruleboxes still resolve through the cached list mapping.
+        cached_result = self._result(rows, html_path)
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=AssertionError("should use cached ruleboxes"),
+        ):
+            rulebox.apply_one(cached_result, opts, self.auth)
+        cached_param = next(
+            p for p in cached_result.ruleboxes[0].params if p.db_list
+        )
+        self.assertEqual(cached_param.value, "Own_Factory_SKU")
+
+    def test_db_list_param_falls_back_to_id_without_mapping(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]
+        html_path = self._write_html("ExpAttr")
+        form = (
+            "<table><tr><td>Negative Blacklist</td><td>"
+            '<select name="list" class="process-input list-from-db" '
+            'set="90156"></select>'
+            "</td></tr></table>"
+        )
+        page = focus_page(
+            make_ul(
+                "dataflow-ul-output",
+                [make_box("9", form_html=form)],
+            ),
+            column_title("ExpAttr"),
+        )
+        opts = self._opts(rulebox_stages=("export",))
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=lambda targets, *a, **k: [
+                (i, r, focus.FocusPage(r.target, html=page))
+                for i, r in enumerate(targets)
+            ],
+        ):
+            result = self._result(rows, html_path)
+            rulebox.apply_one(result, opts, self.auth)
+        param = next(p for p in result.ruleboxes[0].params if p.db_list)
+        self.assertEqual(param.value, "90156")
+
+    def test_db_list_param_fetches_once_when_live_token_present(self) -> None:
+        rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]
+        html_path = self._write_html("ExpAttr")
+        form = (
+            "<table><tr><td>Negative Blacklist</td><td>"
+            '<select name="list" class="process-input list-from-db" '
+            'set="90156"></select>'
+            "</td></tr></table>"
+        )
+        snapshot = (
+            ("PHPSESSID", "rotated-id", "dataflow.productsup.com", "/"),
+        )
+        page_html = focus_page(
+            '<input type="hidden" name="_token" value="tok123">',
+            make_ul(
+                "dataflow-ul-output",
+                [make_box("9", form_html=form)],
+            ),
+            column_title("ExpAttr"),
+        )
+        opts = self._opts(rulebox_stages=("export",))
+        fresh_fetch = mock.Mock(
+            return_value={
+                "90156": {"name": "Own_Factory_SKU", "deleted": False}
+            }
+        )
+        with mock.patch.object(
+            rulebox.focus,
+            "iter_requests",
+            side_effect=lambda targets, *a, **k: [
+                (
+                    i,
+                    r,
+                    focus.FocusPage(
+                        r.target, html=page_html, cookies=snapshot
+                    ),
+                )
+                for i, r in enumerate(targets)
+            ],
+        ), mock.patch.object(
+            rulebox_lists, "fetch_lists", fresh_fetch
+        ):
+            result = self._result(rows, html_path)
+            rulebox.apply_one(result, opts, self.auth)
+        self.assertEqual(fresh_fetch.call_count, 1)
+        call_args = fresh_fetch.call_args.args
+        self.assertEqual(call_args[0], "100")
+        self.assertEqual(call_args[2], "tok123")
+        self.assertEqual(fresh_fetch.call_args.kwargs.get("cookies"), snapshot)
+        param = next(p for p in result.ruleboxes[0].params if p.db_list)
+        self.assertEqual(param.value, "Own_Factory_SKU")
+        lists_path = rulebox_lists.lists_cache_path(
+            opts.rulebox_cache_dir, "100"
+        )
+        self.assertEqual(
+            rulebox_lists.load_lists(lists_path),
+            {"90156": {"name": "Own_Factory_SKU", "deleted": False}},
+        )
 
     def test_apply_one_forwards_broad_attr_match(self) -> None:
         rows = [["Imp", "Rule", "Inter", "ExpRule", "ExpAttr", "Main Source"]]

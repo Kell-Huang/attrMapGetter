@@ -144,6 +144,22 @@ class CacheTests(unittest.TestCase):
         self.assertIsNone(rulebox._negative_get(sidecar_path, "attr"))
         self.assertEqual(rulebox._negative_inter, {})
 
+    def test_clearing_rulebox_cache_deletes_list_names_and_resets_memory(self) -> None:
+        from core import rulebox_lists
+
+        path = rulebox_lists.lists_cache_path(
+            self.out_dir / "cache" / "rulebox", "355131"
+        )
+        rulebox_lists.save_lists(
+            path,
+            "355131",
+            {"90156": {"name": "Own_Factory_SKU", "deleted": False}},
+        )
+        self.assertIsNotNone(rulebox_lists.get_cached_lists(path))
+        cache.clear_caches(self.out_dir, ["rulebox"])
+        self.assertFalse(path.exists())
+        self.assertIsNone(rulebox_lists.get_cached_lists(path))
+
     def test_format_size(self) -> None:
         self.assertEqual(cache.format_size(0), "0 B")
         self.assertEqual(cache.format_size(999), "999 B")

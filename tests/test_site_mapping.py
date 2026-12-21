@@ -494,6 +494,31 @@ class SiteMappingReportTests(unittest.TestCase):
             ["Feed", None, "Exp", "/", "Inter", "/", "Imp"],
         )
 
+    def test_db_list_name_is_rendered_in_mapping_report(self) -> None:
+        rows = [["Imp", "R", "Inter", "ER", "Exp", "Main Source"]]
+        cm = ConnectionMap(
+            import_links={("Imp", "Inter"): STATUS_MAIN},
+            export_links={("Inter", "Exp"): STATUS_MAIN},
+        )
+        box = _box(
+            STAGE_EXPORT,
+            "Exp",
+            params=(
+                rulebox.RuleBoxParam(
+                    "Negative Blacklist",
+                    "list",
+                    "select",
+                    "Own_Factory_SKU",
+                    (),
+                    db_list="blacklist",
+                ),
+            ),
+        )
+        result = _result("1", rows, cm, [box])
+        paths = self._write([result])
+        ws = load_workbook(paths[0])["Shop A"]
+        self.assertEqual(ws.cell(2, 4).value, "Some Box\nNegative Blacklist: Own_Factory_SKU")
+
     def test_long_list_cell_is_clipped_and_warns(self) -> None:
         huge = "x" * 33_000
         rows = [["Imp", "R", "Inter", "ER", "Exp", "Main Source"]]

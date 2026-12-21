@@ -39,8 +39,8 @@ CACHE_CATEGORIES: tuple[CacheCategory, ...] = (
     CacheCategory(
         "rulebox",
         "Rulebox cache",
-        "Rulebox focus page results and cached empty results "
-        "(intermediate and export).",
+        "Rulebox focus page results, cached empty results and per-site "
+        "database list names (intermediate, export and lists).",
     ),
 )
 
@@ -182,6 +182,12 @@ def clear_caches(
             from . import rulebox
 
             rulebox.reset_negative_cache()
+        except Exception:  # noqa: BLE001 - cache clearing must still succeed
+            pass
+        try:
+            from . import rulebox_lists
+
+            rulebox_lists.reset_cache()
         except Exception:  # noqa: BLE001 - cache clearing must still succeed
             pass
     return results

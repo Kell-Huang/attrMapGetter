@@ -80,6 +80,41 @@ class FormattingHelperTests(unittest.TestCase):
         )
         self.assertEqual(reporter._format_rulebox_params(_make_box(params=())), "")
 
+    def test_format_db_list_param_uses_resolved_name(self) -> None:
+        resolved = _make_box(
+            params=(
+                rulebox.RuleBoxParam(
+                    "Negative Blacklist",
+                    "list",
+                    "select",
+                    "Own_Factory_SKU",
+                    (),
+                    db_list="blacklist",
+                ),
+                rulebox.RuleBoxParam("Skip Priority", "skipPriority", "text", "20"),
+            )
+        )
+        self.assertEqual(
+            reporter._format_rulebox_params(resolved),
+            "Negative Blacklist: Own_Factory_SKU\nSkip Priority: 20",
+        )
+        fallback = _make_box(
+            params=(
+                rulebox.RuleBoxParam(
+                    "Negative Blacklist",
+                    "list",
+                    "select",
+                    "90156",
+                    (),
+                    db_list="blacklist",
+                ),
+            )
+        )
+        self.assertEqual(
+            reporter._format_rulebox_params(fallback),
+            "Negative Blacklist: 90156",
+        )
+
     def test_rulebox_display_combines_title_and_parameters(self) -> None:
         params = (
             rulebox.RuleBoxParam("Mode", "mode", "select", "Text After", ("First", "Text After")),

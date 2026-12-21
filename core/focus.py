@@ -37,7 +37,7 @@ from concurrent.futures import (
     ThreadPoolExecutor,
     wait,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 from urllib.parse import quote
@@ -200,10 +200,34 @@ class FocusPage:
     target: FocusTarget
     html: str | None = None
     error: str | None = None
+    # Cookies of the session that fetched this page (name, value, domain,
+    # path), e.g. a PHPSESSID rotated by the focus response so follow-up
+    # POSTs can reuse the same server-side session. Not logged/compared.
+    cookies: tuple[tuple[str, str, str, str], ...] = field(
+        default=(), repr=False, compare=False
+    )
 
     @property
     def ok(self) -> bool:
         return self.error is None and self.html is not None
+
+
+def _cookie_snapshot(
+    session: requests.Session,
+) -> tuple[tuple[str, str, str, str], ...]:
+    """Snapshot a session's cookie jar as plain tuples."""
+    try:
+        return tuple(
+            (
+                str(cookie.name),
+                str(cookie.value),
+                str(cookie.domain or ""),
+                str(cookie.path or "/"),
+            )
+            for cookie in session.cookies
+        )
+    except Exception:  # noqa: BLE001 - cookie snapshot is best-effort
+        return ()
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +608,11 @@ def _fetch_one(
                 if attempt < retries:
                     _sleep_interruptibly(_retry_delay(attempt), cancel_event)
                 continue
-            return FocusPage(target, html=resp.text)
+            return FocusPage(
+                target,
+                html=resp.text,
+                cookies=_cookie_snapshot(session),
+            )
 
         last_error = f"HTTP {resp.status_code}"
         if resp.status_code not in RETRY_STATUSES:

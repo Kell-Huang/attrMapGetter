@@ -5,7 +5,6 @@ from pathlib import Path
 
 from core import api as pu_api
 from core import pipeline
-from core import session as pu_session
 from core import twig
 from core.credentials import CredentialsError, load_credentials, redact_token
 from core.models import Channel, PipelineOptions, Project, Selection, Site
@@ -263,25 +262,6 @@ def run(opts: PipelineOptions | None = None) -> int:
 
     print(f"[INFO] API base URL:      {base_url}")
     print(f"[INFO] Dataflow base URL: {dataflow_base_url}")
-    remaining = pu_session.session_remaining_minutes()
-    if remaining is not None:
-        if remaining < 0:
-            print(
-                "[WARN] Dataflow session cookie "
-                f"{pu_session.format_remaining(remaining)}; requests may "
-                "fail with 401/403. Re-login in the GUI first."
-            )
-        elif remaining < pu_session.session_warn_minutes():
-            print(
-                "[WARN] Dataflow session cookie "
-                f"{pu_session.format_remaining(remaining)}; it may expire "
-                "during a long run."
-            )
-        else:
-            print(
-                "[INFO] Dataflow session cookie "
-                f"{pu_session.format_remaining(remaining)}."
-            )
     if opts.rulebox_stages:
         stages_text = " + ".join(opts.rulebox_stages)
         attrs_text = ""

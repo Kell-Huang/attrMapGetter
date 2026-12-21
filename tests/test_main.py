@@ -304,10 +304,6 @@ class CliActiveOnlyTests(unittest.TestCase):
         ), mock.patch.object(
             ui_cli.pu_api, "PuApiClient"
         ), mock.patch.object(
-            ui_cli.pu_session,
-            "session_remaining_minutes",
-            return_value=None,
-        ), mock.patch.object(
             ui_cli, "_collect_selections", return_value=[]
         ) as collect, contextlib.redirect_stdout(io.StringIO()):
             rc = ui_cli.run(PipelineOptions(active_only=True))
@@ -316,7 +312,9 @@ class CliActiveOnlyTests(unittest.TestCase):
 
 
 class CliSessionNoticeTests(unittest.TestCase):
-    def _run(self, remaining: int | None) -> tuple[int, str]:
+    def test_cli_ignores_cookie_expiry_and_prints_no_session_notice(self) -> None:
+        from core import session as pu_session
+
         creds = {
             "token": "tok",
             "base_url": "https://api.example",
@@ -328,42 +326,17 @@ class CliSessionNoticeTests(unittest.TestCase):
         ), mock.patch.object(
             ui_cli.pu_api, "PuApiClient"
         ), mock.patch.object(
-            ui_cli.pu_session,
+            pu_session,
             "session_remaining_minutes",
-            return_value=remaining,
+            side_effect=AssertionError("cookie expiry must not be consulted"),
         ), mock.patch.object(
             ui_cli, "_collect_selections", return_value=[]
         ), contextlib.redirect_stdout(out):
             rc = ui_cli.run()
-        return rc, out.getvalue()
-
-    def test_healthy_session_prints_remaining_minutes(self) -> None:
-        rc, text = self._run(161)
         self.assertEqual(rc, 1)
-        self.assertIn(
-            "[INFO] Dataflow session cookie expires in 2h 41m.", text
-        )
-
-    def test_expired_session_prints_warning(self) -> None:
-        rc, text = self._run(-10)
-        self.assertEqual(rc, 1)
-        self.assertIn(
-            "[WARN] Dataflow session cookie expired 10 min ago", text
-        )
-        self.assertIn("Re-login in the GUI first.", text)
-
-    def test_expiring_soon_session_prints_warning(self) -> None:
-        rc, text = self._run(5)
-        self.assertEqual(rc, 1)
-        self.assertIn(
-            "[WARN] Dataflow session cookie expires in 5 min", text
-        )
-        self.assertIn("may expire during a long run", text)
-
-    def test_no_expiry_information_prints_nothing(self) -> None:
-        rc, text = self._run(None)
-        self.assertEqual(rc, 1)
-        self.assertNotIn("Dataflow session cookie", text)
+        self.assertNotIn("Dataflow session cookie", out.getvalue())
+        self.assertNotIn("expired", out.getvalue())
+        self.assertFalse(hasattr(ui_cli, "pu_session"))
 
 
 if __name__ == "__main__":

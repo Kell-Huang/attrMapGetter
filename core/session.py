@@ -1,14 +1,29 @@
-"""Session file helpers (auth cookies saved as pu_auth.json)."""
+"""Session file helpers (auth cookies saved as pu_auth.json).
+
+Cookie ``expires`` values are client-side metadata only (the browser may
+drop a cookie earlier than the server-side session actually expires, and
+requests keeps sending saved cookies regardless).  The expiry helpers
+here are diagnostic only; run gating and user prompts rely on actual
+server responses instead (see :func:`is_auth_failure_message`).
+"""
 
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import models
 from .settings import section
+
+_AUTH_FAILURE_RE = re.compile(
+    r"unauthor|session expired|login redirect"
+    r"|\b(?:http|status|error|code)\b\s*[:=]?\s*(?:401|403)\b"
+    r"|\b(?:401|403)\s+(?:unauthori[sz]ed|forbidden)\b",
+    re.IGNORECASE,
+)
 
 
 def _resolve_auth_file(auth_file: Path | None) -> Path:
@@ -58,9 +73,21 @@ def _cookie_applies(cookie: dict, host: str) -> bool:
     return host == bare
 
 
+def is_auth_failure_message(message: object) -> bool:
+    """True when text indicates a real server-side auth/session failure.
+
+    Covers API 401/403 errors, unauthorized wording and dataflow focus or
+    overview redirects to the login page ("session expired (login
+    redirect)"). Used to decide when to ask the user to log in again.
+    """
+    return bool(_AUTH_FAILURE_RE.search(str(message or "")))
+
+
 def session_expiry(auth_file: Path | None = None) -> float | None:
     """Earliest expiry epoch among cookies sent to the dataflow host.
 
+    Diagnostic metadata only: the saved cookie ``expires`` value does not
+    reliably predict when the server-side dataflow session stops working.
     Reads the Playwright-compatible ``storage_state`` file written by the
     login flow and returns the smallest ``expires`` value of cookies that
     apply to the host in ``hosts.dataflow_base_url``. Returns ``None`` when
@@ -118,12 +145,3 @@ def format_remaining(minutes: int) -> str:
         hours, mins = divmod(elapsed, 60)
         return f"expired {hours}h {mins}m ago"
     return f"expired {elapsed} min ago"
-
-
-def session_warn_minutes() -> int:
-    """Threshold from ``login.session_warn_minutes`` (default 10)."""
-    try:
-        value = int(section("login").get("session_warn_minutes", 10))
-    except (TypeError, ValueError):
-        return 10
-    return max(0, value)

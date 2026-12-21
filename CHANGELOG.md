@@ -48,6 +48,19 @@ the GUI header.
   and column; overflow continues as `Rulebox Lists (2)` etc.). The
   original per-channel report path is unchanged.
 
+### Changed
+
+- Session expiry handling now relies only on real server responses.
+  Saved `pu_auth.json` cookie `expires` values are client-side metadata
+  (the dataflow session can keep working well past the advertised 30
+  minutes), so the Start precheck dialog, GUI/CLI expiry warnings,
+  expiry tooltip countdown and `login.session_warn_minutes` setting were
+  removed. `core/session.py` expiry helpers remain diagnostic only.
+  Authentication failures are detected from actual 401/403/unauthorized
+  responses and focus/overview login-redirect warnings, which trigger
+  the **Session may have expired / Login again now?** prompt after a run
+  (focus warnings are now tracked too).
+
 ## [v0.4.0] - 2026-12-20
 
 ### Changed

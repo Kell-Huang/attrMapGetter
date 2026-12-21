@@ -69,7 +69,6 @@ class ConfigReloadTests(unittest.TestCase):
         data["paths"]["auth_file"] = "custom_auth.json"
         data["paths"]["login_debug_file"] = "custom_debug.html"
         data["login"]["max_steps"] = 9
-        data["login"]["session_warn_minutes"] = 5
         data["validation"]["page_markers"] = [
             "source-columns",
             "intermediate-columns",
@@ -187,7 +186,6 @@ class ConfigReloadTests(unittest.TestCase):
         self.assertEqual(flow.timeout, 45.0)
         self.assertEqual(flow.retries, 5)
         self.assertAlmostEqual(flow.backoff, 0.25)
-        self.assertEqual(session.session_warn_minutes(), 5)
         self.assertFalse(session.session_exists())
 
     def test_minimal_sections_keep_current_runtime_values(self) -> None:

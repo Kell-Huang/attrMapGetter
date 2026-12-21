@@ -113,20 +113,26 @@ class SessionExpiryTests(unittest.TestCase):
         self.assertEqual(session.format_remaining(-1), "expired 1 min ago")
         self.assertEqual(session.format_remaining(-125), "expired 2h 5m ago")
 
-    def test_warn_minutes_reads_settings_and_handles_bad_values(self) -> None:
-        self.assertIsInstance(session.session_warn_minutes(), int)
-        with mock.patch.object(
-            session, "section", return_value={"session_warn_minutes": "bad"}
+    def test_is_auth_failure_message_matches_server_auth_failures(self) -> None:
+        for message in (
+            "HTTP 401",
+            "HTTP 403 forbidden",
+            "Unauthorized",
+            "ERROR: session expired (login redirect)",
+            "[WARN] rulebox export/sku: session expired (login redirect)",
+            "login redirect",
         ):
-            self.assertEqual(session.session_warn_minutes(), 10)
-        with mock.patch.object(
-            session, "section", return_value={"session_warn_minutes": -5}
+            self.assertTrue(session.is_auth_failure_message(message), message)
+        for message in (
+            "",
+            None,
+            "HTTP 500 from overview",
+            "timeout",
+            "parse failed: bad row 4010",
+            "1 cell(s) truncated (max 401 chars omitted)",
+            "[WARN] rulebox export/401: no boxes parsed",
         ):
-            self.assertEqual(session.session_warn_minutes(), 0)
-        with mock.patch.object(
-            session, "section", return_value={"session_warn_minutes": 10}
-        ):
-            self.assertEqual(session.session_warn_minutes(), 10)
+            self.assertFalse(session.is_auth_failure_message(message), message)
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ Playwright dependency).
 │   - Log card, progress bar, status (incl. Writing n/N, cancelled)    │
 │   - Cancel at every stage (unloaded-node fetch, pipeline, writing)   │
 │   - App icon on main window, login dialog and message boxes          │
-│   - Session-cookie expiry in Login tooltip, startup log and Start    │
+│   - Re-login prompt only after real 401/403/login redirect           │
 │   - Result dialogs: failed list + Retry failed / Open reports folder │
 │                                                                      │
 │ ui/login.py                       LoginWorker(QThread) / LoginDialog │
@@ -270,8 +270,8 @@ All non-styling tunables live in `config/settings.json`, grouped by
 purpose: `hosts` (API / dataflow / auth hostnames), `endpoints` (URL
 path templates and default login URL), `http` (timeouts, worker counts,
 request pacing, retry policy), `paths` (auth, credentials, output,
-saved-login, UI-state and style files), `login` (`max_steps`,
-`session_warn_minutes`), `validation` (required HTML markers:
+saved-login, UI-state and style files), `login` (`max_steps`),
+`validation` (required HTML markers:
 `source-columns` and `intermediate-columns`; an export section is
 detected when present) and `report` (file / sheet names,
 `rulebox_summary_prefix` for the cross-channel workbook,
@@ -282,9 +282,11 @@ timestamp format). `paths.ui_state_file` (default `config/ui_state.ini`)
 is where the GUI remembers its Options card values, the **ACTIVE ONLY**
 tree toggle, the **Site Rule Mapping Only** mode, window geometry and
 splitter layout; delete it to reset the remembered UI.
-`login.session_warn_minutes` (default `10`) is how soon before the
-dataflow session cookie expires the GUI prompts at Start and the CLI
-prints a warning. Relative paths in `paths` are resolved against the
+Saved cookie `expires` values are client-side metadata only: the
+`core.session` expiry helpers are diagnostic and never block a run or
+trigger warnings; real session failures are detected from server
+responses (401/403 or redirects to the login page). Relative paths in
+`paths` are resolved against the
 project root, not the process working directory, so the app can be
 launched from any directory. The application name and version live in
 `core/version.py` (currently `v0.4.0`) and feed both `main.py --version`
@@ -481,16 +483,16 @@ serves the web app shell, not the REST API).
   empty-result and list-name caches; list names are fetched once per
   site from `POST /action/get-columns` and never expire). **Reload config**
   re-reads `config/settings.json` at runtime (see Configuration).
-- Session expiry precheck: the GUI logs the remaining dataflow session
-  cookie minutes at startup and after login and shows them in the
-  **Login** button tooltip. Starting a run when the cookie is expired or
-  expires within `login.session_warn_minutes` (default 10 min) asks
-  whether to login now (Yes), continue anyway (No) or cancel (Cancel);
-  the CLI prints the remaining minutes or a `[WARN]` line instead of
-  waiting for a mid-run 401/403.
+- Session failure handling: saved cookie `expires` values are not used to
+  block Start or print expiry warnings (the client-side value does not
+  predict server-side session validity; `core/session.py` expiry helpers
+  remain diagnostic only). When a run actually hits an auth failure —
+  channel errors with 401/403/unauthorized, or focus/overview warnings
+  about a login redirect/session expired — the GUI asks **Login again
+  now?** at the end of the run; the CLI prints no session-cookie notice.
 - CLI menu: `python main.py --ui cli`. The CLI reuses `pu_auth.json`
-  written by the GUI login; if it is missing or expired, click **Login**
-  in the GUI first. Add `--active-only` to list and select active channels
+  written by the GUI login; if it is missing or the server rejects it,
+  click **Login** in the GUI first. Add `--active-only` to list and select active channels
   only (inactive channels are filtered out of each site's list; a site
   with none prints `No active channels in this site.`); with the GUI the
   same flag switches the **ACTIVE ONLY** tree toggle on for that launch.
@@ -677,7 +679,7 @@ and manual dispatch). Linux runners install the Qt runtime libraries so
 the offscreen GUI tests run there too; Windows runners additionally
 exercise the DPAPI saved-password tests.
 
-It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, per-site shared Twig caching and batched cross-channel Twig enrichment, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, parallel HTML parsing (pool results and serial fallback), 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, long-list compaction with `List Ref` / `Full list:` hints, shared per-site and per-feed export `Rulebox Lists` sheets (site-folder and flat layouts, deduplication, all-cancelled sites), the streamed row-XML list writer (openpyxl parity with special characters, flush boundary, truncation warning, fallback), Excel cell-limit truncation warnings and highlights, write progress/cancellation ordering and skipped feeds, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring and cancellation summary, GUI option controls, saved UI state restore/override/save, the ACTIVE ONLY tree filter (chip state/icon, inactive hiding, search interplay, hint readout, selection and unloaded-node exclusion, skipped-channel log, persistence), debounced loaded-node search, session-cookie expiry parsing/formatting and Start precheck, rulebox progress display, cancelling while unloaded channels are fetched, cancelled-run dialogs and statuses, result-dialog report-folder action, failed-channel listing and retry-failed queueing, multi-action message-box helper, cache statistics/clearing and the Cache manager dialog (selection, confirmation, busy guard, partial deletion errors, button-fit sizing), atomic settings reload with rollback on invalid files/values and module/option refreshers, the GUI Reload config flow (default updates, kept custom out dir, error handling, busy guard, API client and auth-file refresh), login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), CLI session notice, CLI `--active-only` parsing and channel filtering, Site Rule Mapping Only chain construction/filtering (Main/Warning edges, `NOT MAPPED`, placeholder names, no-rule suffixes), the per-site mapping workbook (7-column layout, merged feeds, links, styles, wide deduplicated `List Ref` columns, sheet/column splitting, truncation, cancellation, error workbook), the rulebox target narrowing for retained chains, and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
+It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, per-site shared Twig caching and batched cross-channel Twig enrichment, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, parallel HTML parsing (pool results and serial fallback), 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, long-list compaction with `List Ref` / `Full list:` hints, shared per-site and per-feed export `Rulebox Lists` sheets (site-folder and flat layouts, deduplication, all-cancelled sites), the streamed row-XML list writer (openpyxl parity with special characters, flush boundary, truncation warning, fallback), Excel cell-limit truncation warnings and highlights, write progress/cancellation ordering and skipped feeds, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring and cancellation summary, GUI option controls, saved UI state restore/override/save, the ACTIVE ONLY tree filter (chip state/icon, inactive hiding, search interplay, hint readout, selection and unloaded-node exclusion, skipped-channel log, persistence), debounced loaded-node search, diagnostic session-cookie expiry helpers, server-auth-failure detection and re-login prompt, rulebox progress display, cancelling while unloaded channels are fetched, cancelled-run dialogs and statuses, result-dialog report-folder action, failed-channel listing and retry-failed queueing, multi-action message-box helper, cache statistics/clearing and the Cache manager dialog (selection, confirmation, busy guard, partial deletion errors, button-fit sizing), atomic settings reload with rollback on invalid files/values and module/option refreshers, the GUI Reload config flow (default updates, kept custom out dir, error handling, busy guard, API client and auth-file refresh), login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), no CLI session-cookie notice, CLI `--active-only` parsing and channel filtering, Site Rule Mapping Only chain construction/filtering (Main/Warning edges, `NOT MAPPED`, placeholder names, no-rule suffixes), the per-site mapping workbook (7-column layout, merged feeds, links, styles, wide deduplicated `List Ref` columns, sheet/column splitting, truncation, cancellation, error workbook), the rulebox target narrowing for retained chains, and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
 
 ### 😖say good byeeeeee to tedious investigationnnnnnn
 

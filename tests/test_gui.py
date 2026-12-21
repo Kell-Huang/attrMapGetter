@@ -58,14 +58,6 @@ class GuiOptionTests(unittest.TestCase):
         save_state = mock.patch.object(main_window, "save_ui_state")
         save_state.start()
         self.addCleanup(save_state.stop)
-        # Do not let the developer's real pu_auth.json expiry pop dialogs.
-        session_expiry = mock.patch.object(
-            main_window.pu_session,
-            "session_remaining_minutes",
-            return_value=None,
-        )
-        session_expiry.start()
-        self.addCleanup(session_expiry.stop)
 
     def _window(self, opts: PipelineOptions | None = None):
         window = gui.AttrMapGetterWindow(opts)
@@ -555,117 +547,60 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(state.geometry.isEmpty())
         self.assertFalse(state.splitter_state.isEmpty())
 
-    def test_login_tooltip_and_log_show_session_expiry(self) -> None:
+    def test_login_tooltip_ignores_saved_cookie_expiry(self) -> None:
         window = self._window()
         window._session_ok = True
         with mock.patch.object(
             main_window.pu_session,
             "session_remaining_minutes",
-            return_value=161,
-        ):
-            window._refresh_login_button()
-            self.assertIn(
-                "expires in 2h 41m", window._login_button.toolTip()
-            )
-            window._log_session_expiry()
-        self.assertIn(
-            "[INFO] Dataflow session cookie expires in 2h 41m.",
-            window._log_view.toPlainText(),
-        )
-        with mock.patch.object(
-            main_window.pu_session,
-            "session_remaining_minutes",
-            return_value=-10,
-        ):
-            window._refresh_login_button()
-            self.assertIn(
-                "expired 10 min ago", window._login_button.toolTip()
-            )
-            window._log_session_expiry()
-        log_text = window._log_view.toPlainText()
-        self.assertIn("[WARNING]", log_text)
-        self.assertIn("expired 10 min ago", log_text)
-        with mock.patch.object(
-            main_window.pu_session,
-            "session_remaining_minutes",
-            return_value=5,
-        ):
-            window._log_session_expiry()
-        self.assertIn(
-            "may expire during a long run", window._log_view.toPlainText()
-        )
-        with mock.patch.object(
-            main_window.pu_session,
-            "session_remaining_minutes",
-            return_value=None,
+            side_effect=AssertionError("cookie expiry must not be consulted"),
         ):
             window._refresh_login_button()
         self.assertEqual(
             window._login_button.toolTip(),
             "Your session is active. Click to login again.",
         )
+        self.assertFalse(hasattr(window, "_log_session_expiry"))
+        self.assertFalse(hasattr(window, "_check_session_before_start"))
 
-    def test_start_precheck_warns_when_session_expired_or_expiring(self) -> None:
+    def test_start_is_not_blocked_by_saved_cookie_expiry(self) -> None:
         window = self._window()
-        window._out_edit.setText(str(self.tmp))
         collected = mock.Mock(return_value=[])
         window._collect_selections = collected  # type: ignore[method-assign]
-
         with mock.patch.object(
             main_window.pu_session,
             "session_remaining_minutes",
-            return_value=-10,
+            side_effect=AssertionError("cookie expiry must not block Start"),
         ), mock.patch.object(
-            main_window, "_question", return_value=QMessageBox.Cancel
-        ) as question:
-            window._on_start_clicked()
-        question.assert_called_once()
-        self.assertEqual(
-            question.call_args.args[1], "Session cookie expired"
-        )
-        collected.assert_not_called()
-
-        collected.reset_mock()
-        with mock.patch.object(
-            main_window.pu_session,
-            "session_remaining_minutes",
-            return_value=5,
-        ), mock.patch.object(
-            main_window, "_question", return_value=QMessageBox.No
-        ) as question, mock.patch.object(main_window, "_information") as info:
-            window._on_start_clicked()
-        self.assertEqual(
-            question.call_args.args[1], "Session cookie expiring soon"
-        )
-        collected.assert_called_once()
-        info.assert_called_once()
-
-        collected.reset_mock()
-        with mock.patch.object(
-            main_window.pu_session,
-            "session_remaining_minutes",
-            return_value=-1,
-        ), mock.patch.object(
-            main_window, "_question", return_value=QMessageBox.Yes
-        ), mock.patch.object(
-            window, "_on_login_clicked"
-        ) as login, mock.patch.object(window, "_refresh_start_enabled"):
-            window._on_start_clicked()
-        login.assert_called_once()
-        collected.assert_not_called()
-        self.assertFalse(window._session_ok)
-
-        collected.reset_mock()
-        with mock.patch.object(
-            main_window.pu_session,
-            "session_remaining_minutes",
-            return_value=120,
-        ), mock.patch.object(main_window, "_question") as question, mock.patch.object(
+            main_window, "_question"
+        ) as question, mock.patch.object(
             main_window, "_information"
-        ):
+        ) as info:
             window._on_start_clicked()
         question.assert_not_called()
         collected.assert_called_once()
+        info.assert_called_once()
+
+    def test_session_expired_focus_warning_asks_to_login_at_finish(self) -> None:
+        window = self._window()
+        window._on_rulebox_progress(
+            0,
+            0,
+            0,
+            0,
+            "[WARN] rulebox export/sku: session expired (login redirect)",
+        )
+        self.assertTrue(window._auth_failure_seen)
+        with mock.patch.object(
+            main_window, "_question", return_value=QMessageBox.Yes
+        ) as question, mock.patch.object(
+            window, "_on_login_clicked"
+        ) as login, mock.patch.object(window, "_refresh_start_enabled"):
+            window._on_succeeded([], [])
+        question.assert_called_once()
+        self.assertEqual(question.call_args.args[1], "Session may have expired")
+        login.assert_called_once()
+        self.assertFalse(window._session_ok)
 
     def test_failed_dialog_lists_failures_and_retries_only_failed(self) -> None:
         from tests import make_selection

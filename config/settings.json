@@ -54,8 +54,7 @@
     "ui_state_file": "config/ui_state.ini"
   },
   "login": {
-    "max_steps": 16,
-    "session_warn_minutes": 10
+    "max_steps": 16
   },
   "validation": {
     "page_markers": ["source-columns", "intermediate-columns"]

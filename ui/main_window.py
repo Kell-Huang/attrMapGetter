@@ -182,6 +182,9 @@ class AttrMapGetterWindow(QMainWindow):
         self._pending_retry: tuple[list[Selection], PipelineOptions] | None = None
         # Login state and worker.
         self._session_ok: bool = False
+        # Set when a request/warning shows the server session really failed
+        # (401/403, login redirect); reset for each pipeline run.
+        self._auth_failure_seen: bool = False
         self._last_login_email: str = ""
         self._login_worker: LoginWorker | None = None
         self._login_dialog: LoginDialog | None = None
@@ -672,7 +675,6 @@ class AttrMapGetterWindow(QMainWindow):
         self._session_ok = pu_session.session_exists()
         if self._session_ok:
             self._log("INFO", "pu_auth.json found.")
-            self._log_session_expiry()
         else:
             self._log(
                 "WARNING",
@@ -683,81 +685,6 @@ class AttrMapGetterWindow(QMainWindow):
         self._refresh_login_button()
         self._refresh_start_enabled()
         self._load_projects()
-
-    def _session_remaining(self) -> int | None:
-        """Remaining minutes of the dataflow session cookie (best-effort)."""
-        try:
-            return pu_session.session_remaining_minutes()
-        except Exception:  # noqa: BLE001 - expiry info must never break the GUI
-            return None
-
-    def _log_session_expiry(self) -> None:
-        remaining = self._session_remaining()
-        if remaining is None:
-            return
-        if remaining < 0:
-            self._log(
-                "WARNING",
-                "Dataflow session cookie "
-                f"{pu_session.format_remaining(remaining)}. "
-                "Click Login to refresh the session.",
-            )
-        elif remaining < pu_session.session_warn_minutes():
-            self._log(
-                "WARNING",
-                "Dataflow session cookie "
-                f"{pu_session.format_remaining(remaining)}; it may expire "
-                "during a long run.",
-            )
-        else:
-            self._log(
-                "INFO",
-                "Dataflow session cookie "
-                f"{pu_session.format_remaining(remaining)}.",
-            )
-
-    def _check_session_before_start(self) -> bool:
-        """Warn before Start when the session cookie is expired/expiring.
-
-        Returns False when the run must not start (user chose to login now
-        or cancelled); True when the run may proceed.
-        """
-        remaining = self._session_remaining()
-        if remaining is None:
-            return True
-        warn_minutes = pu_session.session_warn_minutes()
-        if remaining >= warn_minutes:
-            return True
-        if remaining < 0:
-            status = (
-                "The dataflow session cookie "
-                f"{pu_session.format_remaining(remaining)}."
-            )
-            title = "Session cookie expired"
-        else:
-            status = (
-                f"The dataflow session cookie expires in {remaining} min "
-                f"(warning threshold: {warn_minutes} min)."
-            )
-            title = "Session cookie expiring soon"
-        answer = _question(
-            self,
-            title,
-            f"{status}\n\n"
-            "Long runs can fail with 401/403 errors or get redirected to "
-            "the login page once the session expires.\n\n"
-            "Login again before starting?\n"
-            "(Yes = login now, No = continue anyway, Cancel = don't start)",
-            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-            QMessageBox.Yes,
-        )
-        if answer == QMessageBox.Yes:
-            self._session_ok = False
-            self._refresh_login_button()
-            self._refresh_start_enabled()
-            self._on_login_clicked()
-            return False
-        return answer == QMessageBox.No
 
     def _load_projects(self) -> None:
         if self._client is None:
@@ -1450,7 +1377,6 @@ class AttrMapGetterWindow(QMainWindow):
             )
             self._refresh_login_button()
         self._refresh_start_enabled()
-        self._log_session_expiry()
         return notes
 
     def _on_rulebox_toggled(self, checked: bool) -> None:
@@ -1561,9 +1487,6 @@ class AttrMapGetterWindow(QMainWindow):
 
         # Prevent double-clicks from starting multiple workers
         if self._worker is not None or self._fetching_worker:
-            return
-
-        if not self._check_session_before_start():
             return
 
         selections = self._collect_selections()
@@ -1770,6 +1693,7 @@ class AttrMapGetterWindow(QMainWindow):
             return
 
         self._cancel_requested = False
+        self._auth_failure_seen = False
         self._active_reports_dir = opts.report_dir
         self._active_group_by_site = opts.group_by_site
         self._active_run_options = opts
@@ -1822,22 +1746,9 @@ class AttrMapGetterWindow(QMainWindow):
             self._login_button.setText("Login")
             self._login_button.setProperty("flat", True)
             self._login_button.setProperty("secondary", False)
-            remaining = self._session_remaining()
-            if remaining is None:
-                tip = "Your session is active. Click to login again."
-            elif remaining < 0:
-                tip = (
-                    "Dataflow session cookie "
-                    f"{pu_session.format_remaining(remaining)}. "
-                    "Click to login again."
-                )
-            else:
-                tip = (
-                    "Your session is active; dataflow session cookie "
-                    f"{pu_session.format_remaining(remaining)}. "
-                    "Click to login again."
-                )
-            self._login_button.setToolTip(tip)
+            self._login_button.setToolTip(
+                "Your session is active. Click to login again."
+            )
         else:
             self._login_button.setText("Login")
             self._login_button.setProperty("flat", False)
@@ -1937,7 +1848,6 @@ class AttrMapGetterWindow(QMainWindow):
         if email:
             self._log("INFO", f"Logged in as {email}")
         self._session_ok = True
-        self._log_session_expiry()
         self._refresh_login_button()
         self._set_status_value("Ready", "ready")
         remember_note = ""
@@ -2051,6 +1961,8 @@ class AttrMapGetterWindow(QMainWindow):
         if self._status_value.text() != status_text:
             self._set_status_value(status_text, "running")
         if message:
+            if pu_session.is_auth_failure_message(message):
+                self._auth_failure_seen = True
             self._log_prefixed(message)
 
     def _log_prefixed(self, message: str, default_level: str = "INFO") -> None:
@@ -2063,6 +1975,8 @@ class AttrMapGetterWindow(QMainWindow):
         self._log(level, text)
 
     def _on_pipeline_warning(self, message: str) -> None:
+        if pu_session.is_auth_failure_message(message):
+            self._auth_failure_seen = True
         self._log_prefixed(message, "WARNING")
 
     def _on_result(self, result) -> None:
@@ -2160,16 +2074,22 @@ class AttrMapGetterWindow(QMainWindow):
             for r in results
             if r.error
             and not r.cancelled
-            and ("403" in r.error or "401" in r.error or "unauthor" in r.error.lower())
+            and pu_session.is_auth_failure_message(r.error)
         ]
-        if auth_failures:
+        if auth_failures or self._auth_failure_seen:
+            detail = (
+                f"{len(auth_failures)} channel(s) failed with an "
+                "authentication error (login redirect / 401 / 403).\n\n"
+                if auth_failures
+                else "A dataflow request was redirected to the login page "
+                "or rejected by the server.\n\n"
+            )
             answer = _question(
                 self,
                 "Session may have expired",
-                f"{len(auth_failures)} channel(s) failed with a "
-                f"403/401 error.\n\n"
-                f"The Productsup session may have expired.\n\n"
-                f"Login again now?",
+                f"{detail}"
+                "The Productsup session may have expired.\n\n"
+                "Login again now?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes,
             )

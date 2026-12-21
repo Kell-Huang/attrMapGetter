@@ -339,6 +339,41 @@ class PipelineTests(unittest.TestCase):
                 pipeline.run([make_selection("1")], opts)
         self.assertIn("fetch setup failed", str(ctx.exception))
 
+    def test_site_rule_mapping_report_options_are_forwarded(self) -> None:
+        opts = PipelineOptions(
+            out_dir=self.tmp,
+            twig_enabled=False,
+            site_rule_mapping_only=True,
+            rulebox_attrs=("attr_a", "attr_b"),
+            rulebox_attr_match="broad",
+        )
+        selections = [make_selection("1")]
+
+        def fake_fetch(sels, options, **kwargs):
+            return {
+                sel.channel_id: write_text(
+                    options.html_dir / f"slimedit_{sel.channel_id}.txt", "html"
+                )
+                for sel in sels
+            }
+
+        with mock.patch.object(fetcher, "fetch_many", side_effect=fake_fetch):
+            with mock.patch.object(
+                parser,
+                "parse_page",
+                return_value=parser.ParsedPage(
+                    [["Imp", "Rule", "Inter", "Main Source"]], False
+                ),
+            ):
+                with mock.patch.object(
+                    reporter, "write_reports", return_value=[]
+                ) as write:
+                    pipeline.run(selections, opts)
+        kwargs = write.call_args.kwargs
+        self.assertTrue(kwargs["site_rule_mapping_only"])
+        self.assertEqual(kwargs["rulebox_attrs"], ("attr_a", "attr_b"))
+        self.assertEqual(kwargs["rulebox_attr_match"], "broad")
+
     def test_report_error_raises_pipeline_error(self) -> None:
         opts = PipelineOptions(out_dir=self.tmp, twig_enabled=False)
         selections = [make_selection("1")]

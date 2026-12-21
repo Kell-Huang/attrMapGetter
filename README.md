@@ -6,7 +6,8 @@ workbook per channel.
 Pipeline: **select project/site/channel → fetch iframe HTML → parse
 attributes (plus Twig references) → optionally fetch rulebox details →
 write per-channel reports (plus an optional cross-channel Ruleboxes
-summary)**.
+summary)**, or one site-level Rule Mapping workbook when **Site Rule
+Mapping Only** is enabled.
 
 All network access is plain `requests` (no browser automation or
 Playwright dependency).
@@ -32,8 +33,8 @@ Playwright dependency).
 │   - "Remember password" option (Windows DPAPI-encrypted local file)  │
 │   - Options card ("Refresh all caches" toggle / "Fetch rulebox       │
 │     details" master toggle + optional intermediate stage + attrs     │
-│     + Exact/Broad mode + out dir + site-subfolder switch +           │
-│     Reload config / Caches ... buttons)                              │
+│     + Exact/Broad mode + "Site Rule Mapping Only" + out dir +        │
+│     site-subfolder switch + Reload config / Caches ... buttons)      │
 │   - Log card, progress bar, status (incl. Writing n/N, cancelled)    │
 │   - Cancel at every stage (unloaded-node fetch, pipeline, writing)   │
 │   - App icon on main window, login dialog and message boxes          │
@@ -135,6 +136,10 @@ Playwright dependency).
 │   - cross-channel Ruleboxes summary workbook when any ruleboxes      │
 │   - _errors.xlsx when any channel failed                             │
 │                                                                      │
+│ core/site_mapping.py              Site Rule Mapping report           │
+│   - per-site 7-column mapping workbook (main chains only)            │
+│   - wide Rulebox Lists sheet, one column per unique List Ref         │
+│                                                                      │
 │ core/api.py                       Productsup REST                    │
 │   - GET /platform/v2/projects                                        │
 │   - GET /platform/v2/projects/{pid}/sites                            │
@@ -178,6 +183,7 @@ attrMapGetter/
 │   ├── twig.py               Text Template reference resolver
 │   ├── rulebox.py            Applied rulebox parser + cache
 │   ├── reporter.py           Excel report writer
+│   ├── site_mapping.py       Site Rule Mapping Only report writer
 │   ├── version.py            Single source of truth for APP_NAME / APP_VERSION
 │   └── pipeline.py           fetch → parse → twig → rulebox → report
 │
@@ -244,6 +250,11 @@ attrMapGetter/
         │                                             one per site (flat layout:
         │                                             {site}__Rulebox Lists__...)
         ├── Ruleboxes_summary__{timestamp}.xlsx Cross-channel ruleboxes (if any)
+        ├── {project}/{site}/{site_name}_ruleboxes_{timestamp}.xlsx
+        │                                             Site Rule Mapping Only
+        │                                             mode (one per site;
+        │                                             7-column mapping sheet
+        │                                             + Rulebox Lists)
         └── _errors.xlsx                       Only when some channels failed
 ```
 
@@ -263,8 +274,8 @@ detected when present) and `report` (file / sheet names,
 long-list compaction thresholds and the `Rulebox Lists` sheet, and
 timestamp format). `paths.ui_state_file` (default `config/ui_state.ini`)
 is where the GUI remembers its Options card values, the **ACTIVE ONLY**
-tree toggle, window geometry and splitter layout; delete it to reset the
-remembered UI.
+tree toggle, the **Site Rule Mapping Only** mode, window geometry and
+splitter layout; delete it to reset the remembered UI.
 `login.session_warn_minutes` (default `10`) is how soon before the
 dataflow session cookie expires the GUI prompts at Start and the CLI
 prints a warning. Relative paths in `paths` are resolved against the
@@ -421,7 +432,35 @@ serves the web app shell, not the REST API).
   remembered in `config/ui_state.ini` and can be enabled at launch with
   `--active-only`.
   **Refresh all caches (HTML + Twig + rulebox)** bypasses all three caches
-  and is equivalent to the CLI `--refresh` flag. The last Options card
+  and is equivalent to the CLI `--refresh` flag. The Options card also has
+  **Site Rule Mapping Only** (remembered in `config/ui_state.ini`, off by
+  default; no CLI switch): instead of per-channel reports, writing produces
+  one workbook per site at
+  `reports/{project}/{site}/{site_name}_ruleboxes_{timestamp}.xlsx`. Its
+  first sheet (`{site_name}`) has 7 columns — `feed name`, `link` (the
+  channel's destination URL, `Channel.url`), `Export attribute`, `rules`,
+  `Intermediate attribute`, `rules`, `Import attribute` — with one row per
+  retained main-connection chain (Export ← Main/Warning Intermediate ←
+  Main/Warning Import; Sub/Twig/Error edges are never shown). Missing
+  imports show `NOT MAPPED` (placeholder `[Column not defined]` names are
+  kept as-is), missing rulebox details show `/`, and rows lacking an Export
+  or a Main/Warning Intermediate are dropped. `Rulebox attrs` +
+  Exact/Broad also filter retained chains (matching Export or
+  Intermediate) and form the no-rule suffix
+  `{channel_name} - no related {first 10 attrs joined by ", "} rule(s)`
+  (red bold column A only, B–G empty; with no attrs filter just the
+  channel name). Retained chains fetch both Export and Intermediate
+  ruleboxes even when "Also intermediate-stage ruleboxes" is unchecked;
+  when "Fetch rulebox details" itself is off every rules cell is `/`.
+  Long lists are stored once per site in a wide `Rulebox Lists` sheet: one
+  `List Ref L-...` column per unique ref with its values below, and
+  `Full list:` points at the sheet and column (overflow values/columns
+  continue in `Rulebox Lists (2)` etc.). Same-feed rows merge column A and
+  the sheet uses the reference styling (orange/green headers, red no-rule
+  feeds, wrapped centered rules, no borders, autofilter). Per-channel
+  reports, `Ruleboxes`, `Ruleboxes_summary` and shared list workbooks are
+  skipped in this mode; `_errors.xlsx` is still written.
+  The last Options card
   values (out dir, refresh, split by site, rulebox switches/attrs/match)
   and the window/splitter layout are saved to `config/ui_state.ini` on
   close and restored on the next launch; non-default CLI flags (such as
@@ -631,7 +670,7 @@ and manual dispatch). Linux runners install the Qt runtime libraries so
 the offscreen GUI tests run there too; Windows runners additionally
 exercise the DPAPI saved-password tests.
 
-It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, per-site shared Twig caching and batched cross-channel Twig enrichment, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, parallel HTML parsing (pool results and serial fallback), 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, long-list compaction with `List Ref` / `Full list:` hints, shared per-site and per-feed export `Rulebox Lists` sheets (site-folder and flat layouts, deduplication, all-cancelled sites), the streamed row-XML list writer (openpyxl parity with special characters, flush boundary, truncation warning, fallback), Excel cell-limit truncation warnings and highlights, write progress/cancellation ordering and skipped feeds, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring and cancellation summary, GUI option controls, saved UI state restore/override/save, the ACTIVE ONLY tree filter (chip state/icon, inactive hiding, search interplay, hint readout, selection and unloaded-node exclusion, skipped-channel log, persistence), debounced loaded-node search, session-cookie expiry parsing/formatting and Start precheck, rulebox progress display, cancelling while unloaded channels are fetched, cancelled-run dialogs and statuses, result-dialog report-folder action, failed-channel listing and retry-failed queueing, multi-action message-box helper, cache statistics/clearing and the Cache manager dialog (selection, confirmation, busy guard, partial deletion errors, button-fit sizing), atomic settings reload with rollback on invalid files/values and module/option refreshers, the GUI Reload config flow (default updates, kept custom out dir, error handling, busy guard, API client and auth-file refresh), login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), CLI session notice, CLI `--active-only` parsing and channel filtering, and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
+It covers settings/path resolution, credentials and token redaction, HTTP retry and focus pacing, overview fetching/marker validation, 4- and 6-column Twig augmentation, per-site shared Twig caching and batched cross-channel Twig enrichment, selector-based rulebox parsing with structural diagnostics and a golden focus fixture, explicit `<li>` connection parsing with Main/Sub/Warning/Error/Twig connection columns in the first sheet, exact/broad attribute matching, batched rulebox retrieval with per-site intermediate deduplication, persisted negative caching and progress callbacks, parallel HTML parsing (pool results and serial fallback), 4- and 6-column report writing including Detailed Rulebox replacement in the first sheet, long-list compaction with `List Ref` / `Full list:` hints, shared per-site and per-feed export `Rulebox Lists` sheets (site-folder and flat layouts, deduplication, all-cancelled sites), the streamed row-XML list writer (openpyxl parity with special characters, flush boundary, truncation warning, fallback), Excel cell-limit truncation warnings and highlights, write progress/cancellation ordering and skipped feeds, per-channel Ruleboxes sheets and the cross-channel Ruleboxes summary workbook, Keycloak login form classification and forced password-reset submission, pipeline orchestration, CLI argument wiring and cancellation summary, GUI option controls, saved UI state restore/override/save, the ACTIVE ONLY tree filter (chip state/icon, inactive hiding, search interplay, hint readout, selection and unloaded-node exclusion, skipped-channel log, persistence), debounced loaded-node search, session-cookie expiry parsing/formatting and Start precheck, rulebox progress display, cancelling while unloaded channels are fetched, cancelled-run dialogs and statuses, result-dialog report-folder action, failed-channel listing and retry-failed queueing, multi-action message-box helper, cache statistics/clearing and the Cache manager dialog (selection, confirmation, busy guard, partial deletion errors, button-fit sizing), atomic settings reload with rollback on invalid files/values and module/option refreshers, the GUI Reload config flow (default updates, kept custom out dir, error handling, busy guard, API client and auth-file refresh), login reset panel, application/message-box icon wiring and GUI module re-exports (offscreen), CLI session notice, CLI `--active-only` parsing and channel filtering, Site Rule Mapping Only chain construction/filtering (Main/Warning edges, `NOT MAPPED`, placeholder names, no-rule suffixes), the per-site mapping workbook (7-column layout, merged feeds, links, styles, wide deduplicated `List Ref` columns, sheet/column splitting, truncation, cancellation, error workbook), the rulebox target narrowing for retained chains, and Windows DPAPI saved-password storage. GUI tests set `QT_QPA_PLATFORM=offscreen` automatically; DPAPI tests run on Windows and are skipped elsewhere.
 
 ### 😖say good byeeeeee to tedious investigationnnnnnn
 

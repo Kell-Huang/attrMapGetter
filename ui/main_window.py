@@ -202,6 +202,9 @@ class AttrMapGetterWindow(QMainWindow):
         if state.group_by_site is not None:
             self._group_site_check.setChecked(bool(state.group_by_site))
         self._active_only_button.setChecked(bool(state.active_only))
+        self._site_mapping_check.setChecked(
+            bool(state.site_rule_mapping_only)
+        )
         self._rulebox_attrs_edit.setText(state.rulebox_attrs)
         index = self._rulebox_attr_match_combo.findData(
             state.rulebox_attr_match
@@ -236,6 +239,7 @@ class AttrMapGetterWindow(QMainWindow):
             rulebox_attr_match=str(
                 self._rulebox_attr_match_combo.currentData() or "exact"
             ),
+            site_rule_mapping_only=self._site_mapping_check.isChecked(),
             active_only=self._active_only_button.isChecked(),
             geometry=self.saveGeometry(),
             splitter_state=self._splitter.saveState(),
@@ -262,6 +266,10 @@ class AttrMapGetterWindow(QMainWindow):
             self._group_site_check.setChecked(bool(opts.group_by_site))
         if opts.active_only != defaults.active_only:
             self._active_only_button.setChecked(bool(opts.active_only))
+        if opts.site_rule_mapping_only != defaults.site_rule_mapping_only:
+            self._site_mapping_check.setChecked(
+                bool(opts.site_rule_mapping_only)
+            )
         if Path(opts.out_dir) != Path(defaults.out_dir):
             self._out_edit.setText(str(opts.out_dir))
             self._out_edit.setCursorPosition(0)
@@ -496,6 +504,16 @@ class AttrMapGetterWindow(QMainWindow):
         )
         self._rulebox_inter_check.setChecked(False)
         self._rulebox_inter_check.setEnabled(False)
+        self._site_mapping_check = QCheckBox("Site Rule Mapping Only")
+        self._site_mapping_check.setChecked(False)
+        self._site_mapping_check.setToolTip(
+            "Write one site-level 7-column report per site "
+            "(feed name, link, Export attribute, rules, Intermediate "
+            "attribute, rules, Import attribute) with one row per main "
+            "connection chain (Export -> Intermediate -> Import). "
+            "Per-channel reports and summary sheets are not written in "
+            "this mode."
+        )
 
         rulebox_attrs_row = QHBoxLayout()
         rulebox_attrs_row.setSpacing(8)
@@ -547,6 +565,7 @@ class AttrMapGetterWindow(QMainWindow):
         form_layout.addWidget(self._rulebox_check)
         form_layout.addWidget(self._rulebox_inter_check)
         form_layout.addLayout(rulebox_attrs_row)
+        form_layout.addWidget(self._site_mapping_check)
         form_layout.addLayout(out_row)
 
         actions_row = QHBoxLayout()
@@ -1605,6 +1624,7 @@ class AttrMapGetterWindow(QMainWindow):
             rulebox_attrs=rulebox_attrs,
             rulebox_attr_match=rulebox_attr_match,
             group_by_site=self._group_site_check.isChecked(),
+            site_rule_mapping_only=self._site_mapping_check.isChecked(),
         )
         self._active_reports_dir = opts.report_dir
         self._active_group_by_site = opts.group_by_site

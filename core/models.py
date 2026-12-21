@@ -126,6 +126,7 @@ class Channel:
             channel_id=self.id,
             channel_name=self.name,
             dataflow_url=make_dataflow_url(self.site_id, self.id, dataflow_base_url),
+            feed_url=self.url or "",
         )
 
 
@@ -145,6 +146,9 @@ class Selection:
     channel_id: str
     channel_name: str
     dataflow_url: str
+    # Feed destination URL (Channel.url); shown in the site-level
+    # "link" column of the Site Rule Mapping Only report.
+    feed_url: str = ""
 
 
 @dataclass
@@ -238,6 +242,11 @@ class PipelineOptions:
     # inactive channels are hidden in the picker and excluded from the run.
     # core.pipeline.run() itself does not read this field.
     active_only: bool = False
+    # Report mode chosen in the GUI ("Site Rule Mapping Only"): when True,
+    # report writing switches to one site-level 7-column mapping workbook
+    # instead of per-channel reports (see core.site_mapping). The normal
+    # report path is untouched when this is False.
+    site_rule_mapping_only: bool = False
 
     @property
     def html_dir(self) -> Path:

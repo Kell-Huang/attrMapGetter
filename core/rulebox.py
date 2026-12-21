@@ -1539,13 +1539,27 @@ def _apply_many_locked(
     if not active or _is_cancelled(cancel_event):
         return
 
-    stages = tuple(
+    requested_stages = tuple(
         s
         for s in (opts.rulebox_stages or ())
         if s in (STAGE_EXPORT, STAGE_INTERMEDIATE)
     )
-    if not stages:
+    if not requested_stages:
         return
+    # In the Site Rule Mapping Only report both sides of every retained
+    # main chain (Export and Intermediate) are needed regardless of the
+    # intermediate-stage toggle; targets are narrowed to retained chains.
+    site_mapping_only = bool(
+        getattr(opts, "site_rule_mapping_only", False)
+    )
+    stages = (
+        (STAGE_EXPORT, STAGE_INTERMEDIATE)
+        if site_mapping_only
+        else requested_stages
+    )
+    site_mapping_mod = None
+    if site_mapping_only:
+        from . import site_mapping as site_mapping_mod
 
     cache_dir = opts.rulebox_cache_dir
     attrs_filter = tuple(opts.rulebox_attrs or ())
@@ -1563,13 +1577,46 @@ def _apply_many_locked(
         html_text = (
             _read_html(res.html_path) if STAGE_EXPORT in stages else ""
         )
-        targets = collect_targets(
-            res.rows,
-            html_text,
-            stages,
-            attrs_filter,
-            match=opts.rulebox_attr_match,
-        )
+        if site_mapping_only:
+            chains = site_mapping_mod.build_chains(
+                res, attrs_filter, opts.rulebox_attr_match
+            )
+            allowed: set[tuple[str, str]] = set()
+            for chain in chains:
+                export_name = chain.export_attr.strip()
+                if export_name:
+                    allowed.add(
+                        (STAGE_EXPORT, _attr_cache_key(export_name))
+                    )
+                inter_name = chain.intermediate_attr.strip()
+                if inter_name:
+                    allowed.add(
+                        (STAGE_INTERMEDIATE, _attr_cache_key(inter_name))
+                    )
+            if allowed:
+                raw_targets = collect_targets(
+                    res.rows,
+                    html_text,
+                    stages,
+                    None,
+                    match=opts.rulebox_attr_match,
+                )
+                targets = [
+                    target
+                    for target in raw_targets
+                    if (target.stage, _attr_cache_key(target.attr))
+                    in allowed
+                ]
+            else:
+                targets = []
+        else:
+            targets = collect_targets(
+                res.rows,
+                html_text,
+                stages,
+                attrs_filter,
+                match=opts.rulebox_attr_match,
+            )
         site_id = sel.site_id
         if site_id not in site_inter_paths:
             inter_path = intermediate_cache_path(cache_dir, site_id)

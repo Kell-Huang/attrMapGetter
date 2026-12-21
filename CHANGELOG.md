@@ -5,6 +5,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and versions use the `vX.Y.Z` form shown by `python main.py --version` and
 the GUI header.
 
+## [Unreleased]
+
+### Added
+
+- **Site Rule Mapping Only** GUI option (Options card, off by default,
+  remembered in `config/ui_state.ini` as `options/site_rule_mapping_only`,
+  no CLI flag): writes one site-level workbook
+  `reports/{project}/{site}/{site_name}_ruleboxes_{timestamp}.xlsx`
+  instead of per-channel reports, `Ruleboxes`, `Ruleboxes_summary` and
+  shared list workbooks (`_errors.xlsx` is still written). The first
+  sheet (`{site_name}`) has 7 columns — `feed name`, `link`
+  (`Selection.feed_url` from `Channel.url`), `Export attribute`, `rules`,
+  `Intermediate attribute`, `rules`, `Import attribute` — with one row
+  per retained main-connection chain (Export ← Main/Warning Intermediate
+  ← Main/Warning Import); rows without Export or Main/Warning
+  Intermediate are dropped, missing imports show `NOT MAPPED`, missing
+  rules show `/`, and `[Column not defined]` placeholder names are kept.
+  `rulebox_attrs` + Exact/Broad filter retained chains (Export or
+  Intermediate match) and produce the red no-rule row suffix
+  `{channel_name} - no related {first 10 attrs} rule(s)` (channel name
+  only when no attrs filter). Retained chains fetch both Export and
+  Intermediate ruleboxes even when the intermediate-stage toggle is off;
+  with "Fetch rulebox details" off all rules are `/`. Long lists are
+  stored once per site in a wide `Rulebox Lists` sheet (one
+  `List Ref L-...` column per unique ref, `Full list:` naming the sheet
+  and column; overflow continues as `Rulebox Lists (2)` etc.). The
+  original per-channel report path is unchanged.
+
 ## [v0.4.0] - 2026-12-20
 
 ### Changed

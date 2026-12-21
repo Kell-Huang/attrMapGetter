@@ -36,6 +36,7 @@ class UiStateFileTests(unittest.TestCase):
         self.assertFalse(state.rulebox_intermediate)
         self.assertEqual(state.rulebox_attrs, "")
         self.assertEqual(state.rulebox_attr_match, "exact")
+        self.assertFalse(state.site_rule_mapping_only)
         self.assertFalse(state.active_only)
         self.assertTrue(state.geometry.isEmpty())
         self.assertTrue(state.splitter_state.isEmpty())
@@ -50,6 +51,7 @@ class UiStateFileTests(unittest.TestCase):
             rulebox_intermediate=True,
             rulebox_attrs="attr_a, 属性_b",
             rulebox_attr_match="broad",
+            site_rule_mapping_only=True,
             active_only=True,
             geometry=QByteArray(b"geometry-bytes"),
             splitter_state=QByteArray(b"splitter-bytes"),
@@ -64,9 +66,24 @@ class UiStateFileTests(unittest.TestCase):
         self.assertTrue(loaded.rulebox_intermediate)
         self.assertEqual(loaded.rulebox_attrs, state.rulebox_attrs)
         self.assertEqual(loaded.rulebox_attr_match, "broad")
+        self.assertTrue(loaded.site_rule_mapping_only)
         self.assertTrue(loaded.active_only)
         self.assertEqual(bytes(loaded.geometry), b"geometry-bytes")
         self.assertEqual(bytes(loaded.splitter_state), b"splitter-bytes")
+
+    def test_site_rule_mapping_only_roundtrip_and_unknown_value_default(self) -> None:
+        for value in (True, False):
+            preferences.save_ui_state(
+                preferences.UiState(site_rule_mapping_only=value), self.path
+            )
+            loaded = preferences.load_ui_state(self.path)
+            self.assertIs(loaded.site_rule_mapping_only, value)
+        self.path.write_text(
+            "[options]\nsite_rule_mapping_only=maybe\n", encoding="utf-8"
+        )
+        self.assertFalse(
+            preferences.load_ui_state(self.path).site_rule_mapping_only
+        )
 
     def test_active_only_roundtrip_and_unknown_value_default(self) -> None:
         for value in (True, False):

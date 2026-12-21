@@ -128,6 +128,9 @@ def run(
             on_warning=on_warning,
             on_progress=on_progress,
             cancel_event=cancel_event,
+            site_rule_mapping_only=opts.site_rule_mapping_only,
+            rulebox_attrs=opts.rulebox_attrs,
+            rulebox_attr_match=opts.rulebox_attr_match,
         )
     except reporter.ReportError as exc:
         raise PipelineError(f"report write failed: {exc}") from exc

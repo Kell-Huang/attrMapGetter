@@ -31,6 +31,7 @@ class UiState:
     rulebox_intermediate: bool = False
     rulebox_attrs: str = ""
     rulebox_attr_match: str = "exact"
+    site_rule_mapping_only: bool = False
     active_only: bool = False
     geometry: QByteArray = field(default_factory=QByteArray)
     splitter_state: QByteArray = field(default_factory=QByteArray)
@@ -93,6 +94,9 @@ def load_ui_state(path: Path | None = None) -> UiState:
                 settings.value("options/rulebox_attrs", "") or ""
             ),
             rulebox_attr_match="broad" if match_raw == "broad" else "exact",
+            site_rule_mapping_only=_as_bool(
+                settings.value("options/site_rule_mapping_only", False)
+            ),
             active_only=_as_bool(
                 settings.value("options/active_only", False)
             ),
@@ -118,6 +122,9 @@ def save_ui_state(state: UiState, path: Path | None = None) -> None:
     )
     settings.setValue("options/rulebox_attrs", state.rulebox_attrs)
     settings.setValue("options/rulebox_attr_match", state.rulebox_attr_match)
+    settings.setValue(
+        "options/site_rule_mapping_only", bool(state.site_rule_mapping_only)
+    )
     settings.setValue("options/active_only", bool(state.active_only))
     if not state.geometry.isEmpty():
         settings.setValue("window/geometry", state.geometry)

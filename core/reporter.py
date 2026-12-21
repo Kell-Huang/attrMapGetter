@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 from xml.sax.saxutils import escape as _xml_escape
 
 from openpyxl import Workbook
@@ -341,6 +341,9 @@ def write_reports(
     on_warning: Callable[[str], None] | None = None,
     on_progress: WriteProgressFn | None = None,
     cancel_event: threading.Event | None = None,
+    site_rule_mapping_only: bool = False,
+    rulebox_attrs: Sequence[str] = (),
+    rulebox_attr_match: str = "exact",
 ) -> list[Path]:
     """Write one workbook per successful channel plus optional summary.
 
@@ -370,6 +373,12 @@ def write_reports(
     feeds that have not started are skipped and marked with
     ``error='ERROR: cancelled'`` (they are not treated as failures);
     feeds already being written finish normally.
+
+    When ``site_rule_mapping_only`` is True, writing is delegated to
+    :mod:`core.site_mapping` instead: one 7-column mapping workbook per
+    site (plus ``_errors.xlsx``), using ``rulebox_attrs`` and
+    ``rulebox_attr_match`` to filter retained chains and label no-rule
+    feeds. ``workers`` and ``group_by_site`` are unused in that mode.
     """
     if group_by_site is None:
         group_by_site = bool(_report.get("group_by_site", True))
@@ -387,6 +396,23 @@ def write_reports(
 
     timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
     cfg = _list_config()
+
+    if site_rule_mapping_only:
+        # Deferred import: core.site_mapping reuses the helpers in this
+        # module, so it must only load once reporter is fully defined.
+        from . import site_mapping
+
+        return site_mapping.write_site_mapping_reports(
+            results,
+            directory,
+            timestamp=timestamp,
+            attrs=rulebox_attrs,
+            attr_match=rulebox_attr_match,
+            cfg=cfg,
+            on_warning=on_warning,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
 
     succeeded = [r for r in results if r.succeeded]
     failed = [r for r in results if r.error is not None and not r.cancelled]
@@ -996,11 +1022,15 @@ class _ListTargets:
     ``shared_file`` is the file name of the site-shared intermediate
     workbook (it sits in the same folder as the feed report);
     ``export_sheet`` is the title of the feed's own ``Rulebox Lists``
-    sheet. An empty string omits that hint.
+    sheet. An empty string omits that hint. ``column_sheets`` switches
+    to the site-rule-mapping layout: a mapping of list ref to the sheet
+    holding its ``List Ref <ref>`` column, rendered as
+    ``sheet "<name>", column "List Ref <ref>"``.
     """
 
     shared_file: str = ""
     export_sheet: str = ""
+    column_sheets: Mapping[str, str] | None = None
 
 
 def _list_sheet_title(cfg: _ListConfig) -> str:
@@ -1008,13 +1038,20 @@ def _list_sheet_title(cfg: _ListConfig) -> str:
     return _sanitize_sheet_name(cfg.sheet_name, "Rulebox Lists")
 
 
-def _list_location(box, cfg: _ListConfig, targets: _ListTargets) -> str:
+def _list_location(
+    box, cfg: _ListConfig, targets: _ListTargets, *, ref: str = ""
+) -> str:
     """Human-readable location of a compacted list's full values.
 
     Intermediate-stage lists live in the site-shared workbook next to
     the feed report, so the file name is included; export lists live in
-    the feed's own workbook, so the sheet name is enough.
+    the feed's own workbook, so the sheet name is enough. In the
+    site-rule-mapping layout every list lives in a ``List Ref <ref>``
+    column of a wide sheet in the same workbook.
     """
+    if targets.column_sheets is not None:
+        sheet = targets.column_sheets.get(ref) or _list_sheet_title(cfg)
+        return f'sheet "{sheet}", column "List Ref {ref}"'
     stage = str(getattr(box, "stage", "") or "")
     if stage == STAGE_INTERMEDIATE:
         if not targets.shared_file:
@@ -1076,12 +1113,17 @@ def _format_rulebox_params(
         key = label or name or "param"
         value = _normalize_param_value(getattr(param, "value", ""))
         if _is_compact_list_param(name or label, value, cfg):
+            ref = (
+                _list_ref(value)
+                if targets.column_sheets is not None
+                else ""
+            )
             lines.append(
                 _compact_list_block(
                     key,
                     value,
                     cfg,
-                    location=_list_location(box, cfg, targets),
+                    location=_list_location(box, cfg, targets, ref=ref),
                 )
             )
             continue

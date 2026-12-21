@@ -205,6 +205,46 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(captured[0].group_by_site)
         self.assertIs(window._active_group_by_site, False)
 
+    def test_site_rule_mapping_checkbox_restore_save_and_initial_override(
+        self,
+    ) -> None:
+        window = self._window()
+        self.assertEqual(
+            window._site_mapping_check.text(), "Site Rule Mapping Only"
+        )
+        self.assertFalse(window._site_mapping_check.isChecked())
+        self.assertIn("site-level", window._site_mapping_check.toolTip())
+        with mock.patch.object(
+            main_window,
+            "load_ui_state",
+            return_value=main_window.UiState(site_rule_mapping_only=True),
+        ):
+            window._restore_ui_state()
+        self.assertTrue(window._site_mapping_check.isChecked())
+        with mock.patch.object(main_window, "save_ui_state") as save:
+            window._save_ui_state()
+        self.assertTrue(save.call_args.args[0].site_rule_mapping_only)
+
+        window._site_mapping_check.setChecked(False)
+        window._apply_initial_options(
+            PipelineOptions(site_rule_mapping_only=True)
+        )
+        self.assertTrue(window._site_mapping_check.isChecked())
+
+    def test_start_passes_site_rule_mapping_only_option(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        captured: list[PipelineOptions] = []
+        window._collect_selections = lambda: [make_selection("500")]  # type: ignore[method-assign]
+        window._begin_pipeline = lambda selections, opts: captured.append(opts)  # type: ignore[method-assign]
+        window._out_edit.setText(str(self.tmp))
+        window._site_mapping_check.setChecked(True)
+        window._on_start_clicked()
+
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].site_rule_mapping_only)
+
     def test_initial_group_by_site_false_is_applied(self) -> None:
         window = self._window(PipelineOptions(group_by_site=False))
         self.assertFalse(window._group_site_check.isChecked())

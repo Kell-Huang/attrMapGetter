@@ -1247,6 +1247,75 @@ class RuleBoxApplyTests(unittest.TestCase):
                 rulebox.apply_one(r4, opts, self.auth)
         self.assertEqual([b.box_id for b in r4.ruleboxes], ["77"])
 
+    def test_site_rule_mapping_scope_fetches_both_stages_only_for_retained_chains(self) -> None:
+        from core.connections import ConnectionMap, STATUS_MAIN, STATUS_SUB
+
+        rows = [
+            ["ImpKeep", "Rule1", "InterKeep", "ER1", "ExpKeep", "Main Source"],
+            ["ImpOther", "Rule2", "InterOther", "ER2", "ExpOther", "Main Source"],
+            ["ImpSub", "Rule3", "InterSub", "ER3", "ExpSub", "Main Source"],
+        ]
+        cm = ConnectionMap(
+            import_links={
+                ("ImpKeep", "InterKeep"): STATUS_MAIN,
+                ("ImpSub", "InterSub"): STATUS_MAIN,
+            },
+            export_links={
+                ("InterKeep", "ExpKeep"): STATUS_MAIN,
+                ("InterSub", "ExpSub"): STATUS_SUB,
+            },
+        )
+        html_path = self._write_html("ExpKeep", "ExpOther", "ExpSub")
+        result = self._result(rows, html_path)
+        result.connections = cm
+        opts = self._opts(
+            rulebox_stages=("export",),
+            site_rule_mapping_only=True,
+            rulebox_attrs=("expkeep",),
+            rulebox_attr_match="exact",
+        )
+        requested: list[tuple[str, str]] = []
+
+        def fake_pages(targets, *args, **kwargs):
+            pages = []
+            for i, req in enumerate(targets):
+                target = req.target
+                requested.append((target.stage, target.attr))
+                if target.stage == "export":
+                    page = focus_page(
+                        make_ul(
+                            "dataflow-ul-output",
+                            [make_box(box_id=f"e-{target.attr}")],
+                        ),
+                        column_title(target.attr),
+                    )
+                else:
+                    page = focus_page(
+                        make_ul(
+                            "dataflow-ul-input",
+                            [make_box(box_id=f"i-{target.attr}")],
+                        ),
+                        column_title(target.attr, "Intermediate Column"),
+                    )
+                pages.append(
+                    (i, req, focus.FocusPage(target, html=page))
+                )
+            return pages
+
+        with mock.patch.object(
+            rulebox.focus, "iter_requests", side_effect=fake_pages
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rulebox.apply_one(result, opts, self.auth)
+        self.assertEqual(
+            set(requested),
+            {("export", "ExpKeep"), ("intermediate", "InterKeep")},
+        )
+        self.assertEqual(
+            {(box.stage, box.attribute) for box in result.ruleboxes},
+            {("export", "ExpKeep"), ("intermediate", "InterKeep")},
+        )
+
     def test_no_targets_logs_and_skips_network(self) -> None:
         result = self._result([["Imp", "", "Inter", "Main Source"]])
         result.has_export = False

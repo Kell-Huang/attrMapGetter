@@ -5,6 +5,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and versions use the `vX.Y.Z` form shown by `python main.py --version` and
 the GUI header.
 
+## [v0.4.1] - 2026-12-25
+
+### Fixed
+
+- Selected rows in the left channel tree no longer show the platform
+  style's blue highlight strip in the branch gutter (left of the
+  checkbox). `QTreeView::branch:hover` / `:selected` now use the same
+  cream/peach backgrounds as the rows so the selection highlight is
+  continuous.
+- GUI login no longer depends on a real channel/overview page and no
+  longer fails with `Unrecognized login page` when the Keycloak login
+  succeeded but the configured landing page is inaccessible. Login
+  starts and verifies on the dataflow root (`endpoints.login_default_url`
+  is now `https://dataflow.productsup.com/`); the highlighted/checked/
+  active channel selection was removed. After authentication, any
+  non-auth ProductsUp landing page (HTTP < 500, no Keycloak login form)
+  with a Dataflow session cookie (`PHPSESSID`) saves the session —
+  Keycloak cookies alone are not accepted and overview page markers are
+  no longer checked during login. If that landing page returns HTTP
+  401/403/404 the cookies are still saved with a warning (`Signed in, but
+  landing page returned HTTP <code> (no access to <url>)`); without a
+  login cookie the failure reads `Signed in, but no access to <url> (HTTP
+  <code>)`, with only Keycloak cookies `Signed in, but no dataflow
+  session cookie was set (...)`, and otherwise `Not authenticated yet:
+  no session cookie after loading <url>`. Wrong passwords, incomplete
+  OTP and password-reset steps remain unchanged.
+
 ## [v0.4.0] - 2026-12-20
 
 ### Changed

@@ -63,6 +63,11 @@ the GUI header.
 
 ### Fixed
 
+- Selected rows in the left channel tree no longer show the platform
+  style's blue highlight strip in the branch gutter (left of the
+  checkbox). `QTreeView::branch:hover` / `:selected` now use the same
+  cream/peach backgrounds as the rows so the selection highlight is
+  continuous.
 - GUI login no longer depends on a real channel/overview page and no
   longer fails with `Unrecognized login page` when the Keycloak login
   succeeded but the configured landing page is inaccessible. Login

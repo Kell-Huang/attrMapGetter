@@ -73,6 +73,19 @@ class GuiOptionTests(unittest.TestCase):
         )
         self.assertIn('QPushButton[primary="true"]', style)
 
+    def test_tree_branch_states_match_row_selection_styles(self) -> None:
+        style = (Path(__file__).resolve().parent.parent / "style.qss").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "QTreeView::branch:hover {\n    background: #F8F4ED;\n}",
+            style,
+        )
+        self.assertIn(
+            "QTreeView::branch:selected {\n    background: #F3E5D9;\n}",
+            style,
+        )
+
     def test_defaults_have_rulebox_switch_off_and_children_disabled(self) -> None:
         window = self._window()
         self.assertFalse(window._rulebox_check.isChecked())

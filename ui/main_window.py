@@ -1856,6 +1856,10 @@ class AttrMapGetterWindow(QMainWindow):
         if saved:
             saved_email, saved_password = saved
         worker = LoginWorker(auth_file, parent=self)
+        self._log(
+            "INFO",
+            f"Login verification page: {worker.url}",
+        )
         dialog = LoginDialog(
             worker,
             initial_email=saved_email or self._last_login_email,

@@ -393,7 +393,21 @@ serves the web app shell, not the REST API).
   a reset); it is pre-filled on the next login. Uncheck it on a
   successful login to delete the saved password. The dialog's dark brand
   rail tracks the current step and its OTP field accepts codes with or
-  without spaces.
+  without spaces. Login starts and is verified on the dataflow root
+  (`endpoints.login_default_url`, default
+  `https://dataflow.productsup.com/`), independent of any selected or
+  existing channel. After Keycloak authentication, landing on any
+  non-auth ProductsUp page (HTTP < 500, no Keycloak login form) with a
+  Dataflow session cookie (`PHPSESSID`) saves the session; Keycloak
+  cookies alone are not accepted and overview page markers are not
+  required. If the landing page returns HTTP 401/403/404 while `PHPSESSID`
+  is present, the cookies are still saved and the message notes the
+  limited access (`Signed in, but landing page returned HTTP <code> (no
+  access to <url>)`); without any login cookie the error is `Signed in,
+  but no access to <url> (HTTP <code>)`, and with Keycloak cookies but no
+  `PHPSESSID` it is `Signed in, but no dataflow session cookie was set`.
+  Wrong passwords, unfinished OTP and password-reset steps stay on the
+  auth host and are reported as before.
 - GUI: `python main.py`. **Cancel** is honoured at every stage: while
   channels of unloaded tree nodes are being fetched (the pipeline does
   not start), during the HTTP / rulebox / Twig stages, and while reports

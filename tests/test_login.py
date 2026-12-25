@@ -54,6 +54,17 @@ class _Resp:
         self.content = text.encode("utf-8")
 
 
+class DefaultUrlTests(unittest.TestCase):
+    def test_default_login_url_is_channel_free(self) -> None:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(login.DEFAULT_URL)
+        self.assertEqual(parsed.scheme, "https")
+        self.assertTrue(parsed.hostname)
+        self.assertNotIn("/channel/", parsed.path)
+        self.assertIn(parsed.path, ("", "/"))
+
+
 class ClassifyTests(unittest.TestCase):
     def test_login_form_is_password_not_reset(self) -> None:
         kind, _form = login.classify_page(login.parse_page(LOGIN_HTML))
@@ -101,22 +112,20 @@ class LoginFlowResetTests(unittest.TestCase):
         calls: list[tuple[str, str, dict]] = []
         get_count = 0
 
-        def fake_request(_session, method, url, **kwargs):
+        def fake_request(session, method, url, **kwargs):
             nonlocal get_count
             calls.append((method, url, kwargs))
             if method == "GET":
                 get_count += 1
-                if get_count == 1:
-                    return _Resp(url, LOGIN_HTML)
-                return _Resp(
-                    "https://dataflow.productsup.com/index/overview/site/1/channel/2",
-                    AUTHED_HTML,
-                )
+                return _Resp(url, LOGIN_HTML)
             if kwargs.get("data", {}).get("password") == "old-password":
                 return _Resp(
                     "https://auth.productsup.com/realms/productsup/login-actions/required-action",
                     RESET_HTML,
                 )
+            session.cookies.set(
+                "PHPSESSID", "sess-123", domain=".productsup.com", path="/"
+            )
             return _Resp(
                 "https://dataflow.productsup.com/index/overview/site/1/channel/2",
                 AUTHED_HTML,
@@ -140,7 +149,8 @@ class LoginFlowResetTests(unittest.TestCase):
             step = flow.submit("NewPass123!")
             self.assertEqual(step.kind, "done")
             self.assertTrue(out.exists())
-            self.assertEqual(len(step.cookies), 0)
+            names = {cookie["name"] for cookie in step.cookies}
+            self.assertIn("PHPSESSID", names)
 
         reset_post = [
             kw["data"]
@@ -186,6 +196,200 @@ class LoginFlowResetTests(unittest.TestCase):
             self.assertIn("at least 12 characters", step.error)
             self.assertIsNotNone(flow._pending)
             self.assertEqual(flow._pending["kind"], "password_reset")
+
+
+FORBIDDEN_HTML = """<!DOCTYPE html>
+<html><head><title>ProductsUp Dataflow</title></head><body>
+<h1>403 Forbidden</h1>
+<p>You do not have sufficient permissions to access this page.</p>
+</body></html>"""
+
+OTP_HTML = """<!DOCTYPE html>
+<html><head><title>Sign in to Productsup</title></head><body>
+<form id="kc-otp-login-form" action="https://auth.productsup.com/realms/productsup/login-actions/authenticate" method="post">
+  <input id="otp" name="otp" type="text">
+  <input name="login" type="submit" value="Submit">
+</form>
+</body></html>"""
+
+LOGIN_ERROR_HTML = LOGIN_HTML.replace(
+    "</form>",
+    '<div id="input-error" class="alert alert-error">'
+    "Invalid username or password.</div></form>",
+)
+
+LOGIN_ROOT = "https://dataflow.productsup.com/"
+AUTH_LOGIN_URL = (
+    "https://auth.productsup.com/realms/productsup/protocol/openid-connect/auth?x=1"
+)
+
+
+class LoginLandingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="amg_login_landing_"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True)
+        )
+        self.out = self.tmp / "pu_auth.json"
+        self.debug = self.tmp / "_login_debug.html"
+
+    def _flow(self) -> login.LoginFlow:
+        return login.LoginFlow(
+            url=LOGIN_ROOT,
+            out=self.out,
+            email="me@example.com",
+            debug_file=self.debug,
+        )
+
+    def _set_phpsessid(self, session) -> None:
+        session.cookies.set(
+            "PHPSESSID", "sess-123", domain=".productsup.com", path="/"
+        )
+
+    def test_root_landing_after_login_saves_session(self) -> None:
+        gets = 0
+
+        def fake_request(session, method, url, **_kwargs):
+            nonlocal gets
+            if method == "GET":
+                gets += 1
+                return _Resp(AUTH_LOGIN_URL, LOGIN_HTML)
+            self._set_phpsessid(session)
+            return _Resp(
+                LOGIN_ROOT, "<!DOCTYPE html><html><body>Home</body></html>"
+            )
+
+        with mock.patch.object(login, "request_with_retry", side_effect=fake_request):
+            flow = self._flow()
+            step = flow.start()
+            self.assertEqual(step.kind, "password")
+            step = flow.submit("secret")
+        self.assertEqual(gets, 1)
+        self.assertEqual(step.kind, "done")
+        self.assertIn("Authenticated successfully", step.message)
+        self.assertNotIn("markers", step.message)
+        self.assertTrue(self.out.exists())
+        names = {cookie["name"] for cookie in step.cookies}
+        self.assertIn("PHPSESSID", names)
+
+    def test_root_landing_without_session_cookie_fails(self) -> None:
+        def fake_request(_session, method, _url, **_kwargs):
+            if method == "GET":
+                return _Resp(AUTH_LOGIN_URL, LOGIN_HTML)
+            return _Resp(
+                LOGIN_ROOT, "<!DOCTYPE html><html><body>Home</body></html>"
+            )
+
+        with mock.patch.object(login, "request_with_retry", side_effect=fake_request):
+            flow = self._flow()
+            flow.start()
+            step = flow.submit("secret")
+        self.assertEqual(step.kind, "error")
+        self.assertIn("no session cookie", step.error)
+        self.assertFalse(self.out.exists())
+
+    def test_403_landing_after_login_with_cookie_saves_session(self) -> None:
+        def fake_request(session, method, _url, **_kwargs):
+            if method == "GET":
+                return _Resp(AUTH_LOGIN_URL, LOGIN_HTML)
+            self._set_phpsessid(session)
+            session.cookies.set(
+                "KEYCLOAK_SESSION",
+                "kc-session",
+                domain="auth.productsup.com",
+                path="/realms/productsup/",
+            )
+            return _Resp(LOGIN_ROOT, FORBIDDEN_HTML, status_code=403)
+
+        with mock.patch.object(login, "request_with_retry", side_effect=fake_request):
+            flow = self._flow()
+            step = flow.start()
+            self.assertEqual(step.kind, "password")
+            step = flow.submit("secret")
+        self.assertEqual(step.kind, "done")
+        self.assertIn("Authenticated successfully", step.message)
+        self.assertIn("HTTP 403", step.message)
+        self.assertIn("no access", step.message)
+        self.assertTrue(self.out.exists())
+        names = {cookie["name"] for cookie in step.cookies}
+        self.assertIn("PHPSESSID", names)
+        self.assertIn("KEYCLOAK_SESSION", names)
+        self.assertIsNone(flow._pending)
+
+    def test_403_landing_without_session_cookie_reports_no_access(self) -> None:
+        def fake_request(_session, method, _url, **_kwargs):
+            if method == "GET":
+                return _Resp(AUTH_LOGIN_URL, LOGIN_HTML)
+            return _Resp(LOGIN_ROOT, FORBIDDEN_HTML, status_code=403)
+
+        with mock.patch.object(login, "request_with_retry", side_effect=fake_request):
+            flow = self._flow()
+            step = flow.start()
+            step = flow.submit("secret")
+        self.assertEqual(step.kind, "error")
+        self.assertEqual(
+            step.error,
+            f"Signed in, but no access to {LOGIN_ROOT} (HTTP 403)",
+        )
+        self.assertNotIn("Unrecognized login page", step.error)
+        self.assertFalse(self.out.exists())
+
+    def test_landing_with_only_keycloak_cookie_fails(self) -> None:
+        def fake_request(session, method, _url, **_kwargs):
+            if method == "GET":
+                return _Resp(AUTH_LOGIN_URL, LOGIN_HTML)
+            session.cookies.set(
+                "KEYCLOAK_SESSION",
+                "kc-session",
+                domain="auth.productsup.com",
+                path="/realms/productsup/",
+            )
+            return _Resp(LOGIN_ROOT, FORBIDDEN_HTML, status_code=403)
+
+        with mock.patch.object(login, "request_with_retry", side_effect=fake_request):
+            flow = self._flow()
+            flow.start()
+            step = flow.submit("secret")
+        self.assertEqual(step.kind, "error")
+        self.assertIn("no dataflow session cookie", step.error)
+        self.assertIn("HTTP 403", step.error)
+        self.assertFalse(self.out.exists())
+
+    def test_wrong_password_stays_on_auth_login_page(self) -> None:
+        post_url = (
+            "https://auth.productsup.com/realms/productsup/login-actions/authenticate"
+        )
+
+        def fake_request(_session, method, _url, **_kwargs):
+            if method == "GET":
+                return _Resp(AUTH_LOGIN_URL, LOGIN_HTML)
+            return _Resp(post_url, LOGIN_ERROR_HTML)
+
+        with mock.patch.object(login, "request_with_retry", side_effect=fake_request):
+            flow = self._flow()
+            flow.start()
+            step = flow.submit("wrong-password")
+        self.assertEqual(step.kind, "password")
+        self.assertIn("Invalid username or password", step.error)
+        self.assertEqual(flow._pending["kind"], "password")
+        self.assertFalse(self.out.exists())
+
+    def test_otp_step_stays_on_auth_page(self) -> None:
+        post_url = (
+            "https://auth.productsup.com/realms/productsup/login-actions/authenticate"
+        )
+
+        def fake_request(_session, method, _url, **_kwargs):
+            if method == "GET":
+                return _Resp(AUTH_LOGIN_URL, LOGIN_HTML)
+            return _Resp(post_url, OTP_HTML)
+
+        with mock.patch.object(login, "request_with_retry", side_effect=fake_request):
+            flow = self._flow()
+            flow.start()
+            step = flow.submit("secret")
+        self.assertEqual(step.kind, "otp")
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

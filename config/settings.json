@@ -13,7 +13,7 @@
     "overview": "/index/overview/site/{site_id}/channel/{channel_id}",
     "focus_intermediate": "/index/slimedit/site/{site}/channel/{chan}/if/{attr}/focus/intermediate",
     "focus_export": "/index/slimedit/site/{site}/channel/{chan}/ef/{field}/focus/export",
-    "login_default_url": "https://dataflow.productsup.com/index/overview/site/1185317/channel/821244"
+    "login_default_url": "https://dataflow.productsup.com/"
   },
   "http": {
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",

@@ -563,6 +563,34 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(hasattr(window, "_log_session_expiry"))
         self.assertFalse(hasattr(window, "_check_session_before_start"))
 
+    def test_login_worker_uses_default_verification_page(self) -> None:
+        worker = gui.LoginWorker(self.tmp / "auth.json")
+        self.addCleanup(worker.deleteLater)
+        self.assertEqual(worker.url, gui.pu_login.DEFAULT_URL)
+        captured: dict = {}
+
+        class _DoneFlow:
+            def __init__(self, **kwargs) -> None:
+                captured.update(kwargs)
+
+            def start(self):
+                return gui.pu_login.LoginStep(kind="done", message="ok")
+
+        with mock.patch.object(
+            gui.pu_login,
+            "LoginFlow",
+            side_effect=lambda **kwargs: _DoneFlow(**kwargs),
+        ):
+            worker.run()
+        self.assertEqual(captured["url"], gui.pu_login.DEFAULT_URL)
+        self.assertEqual(captured["out"], self.tmp / "auth.json")
+
+    def test_login_worker_accepts_custom_verification_page(self) -> None:
+        target = "https://df.example.test/login"
+        worker = gui.LoginWorker(self.tmp / "auth2.json", url=target)
+        self.addCleanup(worker.deleteLater)
+        self.assertEqual(worker.url, target)
+
     def test_start_is_not_blocked_by_saved_cookie_expiry(self) -> None:
         window = self._window()
         collected = mock.Mock(return_value=[])

@@ -42,9 +42,16 @@ class LoginWorker(QThread):
     finished_ok = Signal(object)  # dict: auth_file / message / cookies / email
     failed = Signal(str)
 
-    def __init__(self, auth_file: Path, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        auth_file: Path,
+        parent: QObject | None = None,
+        *,
+        url: str | None = None,
+    ) -> None:
         super().__init__(parent)
         self._auth_file = auth_file
+        self._url = (url or "").strip() or pu_login.DEFAULT_URL
         self._email = ""
         self._password: str | None = None
         self._answer: tuple[str, ...] | None = None
@@ -54,6 +61,11 @@ class LoginWorker(QThread):
     @property
     def email(self) -> str:
         return self._email
+
+    @property
+    def url(self) -> str:
+        """Login start/verification page (defaults to login_default_url)."""
+        return self._url
 
     def set_credentials(self, email: str, password: str) -> None:
         self._email = email.strip()
@@ -88,7 +100,7 @@ class LoginWorker(QThread):
 
     def run(self) -> None:  # noqa: D401
         flow = pu_login.LoginFlow(
-            url=pu_login.DEFAULT_URL,
+            url=self._url,
             out=self._auth_file,
             remember=True,
             email=self._email or None,

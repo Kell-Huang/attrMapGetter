@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import api as pu_api
+from core import login as pu_login
 from core import secret_store
 from core import session as pu_session
 from core import settings as pu_settings
@@ -1786,6 +1787,10 @@ class AttrMapGetterWindow(QMainWindow):
             self._log("WARNING", f"Saved password ignored: {exc}")
         if saved:
             saved_email, saved_password = saved
+        self._log(
+            "INFO",
+            f"Login verification page: {pu_login.DEFAULT_URL}",
+        )
         worker = LoginWorker(auth_file, parent=self)
         dialog = LoginDialog(
             worker,

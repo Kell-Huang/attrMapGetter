@@ -42,12 +42,10 @@ _hosts = section("hosts")
 _endpoints = section("endpoints")
 _http = section("http")
 _paths = section("paths")
-_validation = section("validation")
 
 AUTH_HOST = str(_hosts["auth_host"])
 COOKIE_DOMAIN_SUFFIX = str(_hosts["cookie_domain_suffix"])
 DEFAULT_URL = str(_endpoints["login_default_url"])
-MARKERS = tuple(_validation["page_markers"])
 AUTH_FILE = resolve_path(_paths["auth_file"])
 DEBUG_FILE = resolve_path(_paths["login_debug_file"])
 UA = str(_http["user_agent"])
@@ -57,22 +55,18 @@ MAX_STEPS = int(section("login")["max_steps"])
 
 def _refresh_from_settings() -> None:
     """Re-derive login flow tunables after ``settings.reload_settings``."""
-    global _hosts, _endpoints, _http, _paths, _validation
-    global AUTH_HOST, COOKIE_DOMAIN_SUFFIX, DEFAULT_URL, MARKERS
+    global _hosts, _endpoints, _http, _paths
+    global AUTH_HOST, COOKIE_DOMAIN_SUFFIX, DEFAULT_URL
     global AUTH_FILE, DEBUG_FILE, UA, REQUEST_TIMEOUT, MAX_STEPS
     _hosts = section("hosts")
     _endpoints = section("endpoints")
     _http = section("http")
     _paths = section("paths")
-    _validation = section("validation")
     AUTH_HOST = str(_hosts.get("auth_host", AUTH_HOST))
     COOKIE_DOMAIN_SUFFIX = str(
         _hosts.get("cookie_domain_suffix", COOKIE_DOMAIN_SUFFIX)
     )
     DEFAULT_URL = str(_endpoints.get("login_default_url", DEFAULT_URL))
-    markers = _validation.get("page_markers")
-    if markers is not None:
-        MARKERS = tuple(markers)
     AUTH_FILE = resolve_path(_paths.get("auth_file", str(AUTH_FILE)))
     DEBUG_FILE = resolve_path(_paths.get("login_debug_file", str(DEBUG_FILE)))
     UA = str(_http.get("user_agent", UA))
@@ -397,12 +391,90 @@ def build_form_data(
 
 
 def _is_authed_response(resp: requests.Response) -> bool:
-    host = (urlparse(resp.url).hostname or "").lower()
-    if AUTH_HOST in host or resp.status_code != 200:
+    """True when the response is a ProductsUp page outside the auth host.
+
+    A successful Keycloak login can land on a dataflow page that is not an
+    overview page (the root redirects to the account's default view) and
+    that page may even return 401/403/404 when the account has no visible
+    site/channel.  Any non-5xx landing page without the Keycloak login form
+    counts as an authenticated landing; the session cookie is checked
+    separately in :meth:`LoginFlow._finish`.
+    """
+    if resp.status_code >= 500:
+        return False
+    if not _is_landing_host(resp.url):
         return False
     if "kc-form-login" in resp.text:
         return False
-    return host.endswith(COOKIE_DOMAIN_SUFFIX)
+    return True
+
+
+def _host_matches(host: str, suffix: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    suffix = (suffix or "").strip().lower().strip(".")
+    if not host or not suffix:
+        return False
+    return host == suffix or host.endswith("." + suffix)
+
+
+def _is_landing_host(url: str) -> bool:
+    """True for a productsup.com page outside the auth host."""
+    host = (urlparse(url).hostname or "").lower()
+    if not host or not _host_matches(host, COOKIE_DOMAIN_SUFFIX):
+        return False
+    return not (AUTH_HOST and _host_matches(host, AUTH_HOST))
+
+
+def _cookie_domain_matches(domain: str | None, host: str) -> bool:
+    domain = (domain or "").strip().lower()
+    host = (host or "").strip().lower()
+    if not host or not domain:
+        return True
+    bare = domain.lstrip(".")
+    if domain.startswith("."):
+        return host == bare or host.endswith("." + bare)
+    return host == bare
+
+
+def _has_dataflow_session(session: requests.Session, url: str = "") -> bool:
+    """True when ``session`` holds a Dataflow ``PHPSESSID`` for ``url``.
+
+    ``PHPSESSID`` is the cookie Dataflow itself uses; cookies issued by
+    Keycloak on ``auth.productsup.com`` are not sent to Dataflow and cannot
+    authenticate API/overview requests on their own.
+    """
+    host = (urlparse(url).hostname or "").lower()
+    for cookie in session.cookies:
+        name = (cookie.name or "").strip().lower()
+        if name != "phpsessid" or not (cookie.value or ""):
+            continue
+        if host and not _cookie_domain_matches(cookie.domain, host):
+            continue
+        return True
+    return False
+
+
+def _has_login_session(session: requests.Session, url: str = "") -> bool:
+    """True when the session holds a Dataflow or Keycloak login cookie.
+
+    Used only to tell "signed in but no access" from "not signed in";
+    saving the session requires a Dataflow ``PHPSESSID`` (see
+    :func:`_has_dataflow_session`).
+    """
+    if _has_dataflow_session(session, url):
+        return True
+    for cookie in session.cookies:
+        name = (cookie.name or "").strip().lower()
+        value = cookie.value or ""
+        if not name or not value:
+            continue
+        if (
+            name == "keycloak_session"
+            or name.startswith("keycloak_session_")
+            or name == "keycloak_identity"
+        ):
+            return True
+    return False
 
 
 def _choice_options(parsed: FormParser) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
@@ -604,8 +676,12 @@ class LoginFlow:
         if self._steps > MAX_STEPS:
             return self._fail("Too many login steps; aborted.")
 
-        if _is_authed_response(resp):
-            return self._finish()
+        if _is_authed_response(resp) and (
+            resp.status_code == 200
+            or submitted_kind is not None
+            or _has_dataflow_session(self._session, resp.url)
+        ):
+            return self._finish(resp)
 
         parsed = parse_page(resp.text)
         kind, form = classify_page(parsed)
@@ -754,32 +830,66 @@ class LoginFlow:
         except requests.RequestException as exc:
             return self._fail(f"Choice submission failed: {type(exc).__name__}: {exc}")
 
-    def _finish(self) -> LoginStep:
-        try:
-            verify = request_with_retry(
-                self._session,
-                "GET",
-                self.url,
-                retries=self.retries,
-                backoff=self.backoff,
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            return self._fail(f"Verification request failed: {type(exc).__name__}: {exc}")
+    def _finish(self, landing: requests.Response | None = None) -> LoginStep:
+        if landing is None:
+            try:
+                verify = request_with_retry(
+                    self._session,
+                    "GET",
+                    self.url,
+                    retries=self.retries,
+                    backoff=self.backoff,
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as exc:
+                return self._fail(
+                    f"Verification request failed: {type(exc).__name__}: {exc}"
+                )
+        else:
+            verify = landing
 
+        final_url = verify.url.split("?")[0]
         if not _is_authed_response(verify):
             self._dump_debug(verify.text)
             return self._fail(
-                f"Not authenticated yet: {verify.status_code} {verify.url.split('?')[0]}"
+                f"Not authenticated yet: {verify.status_code} {final_url}"
             )
 
-        missing = [m for m in MARKERS if m not in verify.text]
-        if missing:
+        if not _has_dataflow_session(self._session, verify.url):
             self._dump_debug(verify.text)
+            if verify.status_code in (401, 403, 404) and not _has_login_session(
+                self._session, verify.url
+            ):
+                return self._fail(
+                    f"Signed in, but no access to {final_url} "
+                    f"(HTTP {verify.status_code})"
+                )
+            if verify.status_code in (401, 403, 404):
+                return self._fail(
+                    f"Signed in, but no dataflow session cookie was set "
+                    f"({final_url}, HTTP {verify.status_code})"
+                )
             return self._fail(
-                f"Page loaded but missing post-login markers: {', '.join(missing)}"
+                f"Not authenticated yet: no session cookie after loading "
+                f"{final_url}"
             )
 
+        warning = ""
+        if verify.status_code in (401, 403, 404):
+            warning = (
+                f"Signed in, but landing page returned HTTP "
+                f"{verify.status_code} (no access to {final_url})"
+            )
+        elif verify.status_code != 200:
+            warning = (
+                f"Signed in, but landing page returned HTTP "
+                f"{verify.status_code} ({final_url})"
+            )
+        return self._save_session(verify, warning=warning)
+
+    def _save_session(
+        self, verify: requests.Response, *, warning: str = ""
+    ) -> LoginStep:
         state = build_storage_state(self._session)
         try:
             _atomic_write_json(self.out, state)
@@ -792,6 +902,8 @@ class LoginFlow:
             f"{len(verify.content) / 1024:.0f} KB), saved to {self.out} "
             f"({len(cookies)} cookie(s))"
         )
+        if warning:
+            message += f"; {warning}"
         self._pending = None
         return LoginStep(kind="done", message=message, cookies=cookies)
 

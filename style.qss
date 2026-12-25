@@ -390,6 +390,14 @@ QTreeView::branch {
     outline: none;
     width: 16px;
 }
+/* Keep the branch gutter in sync with the row states; otherwise the
+   platform style paints its default blue highlight in the selected row. */
+QTreeView::branch:hover {
+    background: #F8F4ED;
+}
+QTreeView::branch:selected {
+    background: #F3E5D9;
+}
 QTreeView::branch:closed:has-children {
     image: url(ui/icons/arrow_right.svg);
     padding-left: 4px;

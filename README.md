@@ -289,7 +289,7 @@ responses (401/403 or redirects to the login page). Relative paths in
 `paths` are resolved against the
 project root, not the process working directory, so the app can be
 launched from any directory. The application name and version live in
-`core/version.py` (currently `v0.4.0`) and feed both `main.py --version`
+`core/version.py` (currently `v0.5.0`) and feed both `main.py --version`
 and the GUI header pill. Set `ATTRMAPGETTER_CONFIG` to load an alternative
 settings file. Channels without an export section (4-column dataflows)
 are supported end-to-end.

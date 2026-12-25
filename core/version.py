@@ -1,4 +1,4 @@
 """Single source of truth for the application name and version."""
 
 APP_NAME = "attrMapGetter"
-APP_VERSION = "v0.4.0"
+APP_VERSION = "v0.5.0"

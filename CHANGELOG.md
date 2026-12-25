@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and versions use the `vX.Y.Z` form shown by `python main.py --version` and
 the GUI header.
 
-## [Unreleased]
+## [v0.5.0] - 2026-12-25
 
 ### Added
 

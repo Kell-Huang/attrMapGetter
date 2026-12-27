@@ -5,6 +5,124 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and versions use the `vX.Y.Z` form shown by `python main.py --version` and
 the GUI header.
 
+## [Unreleased]
+
+### Added
+
+- Channels footer now shows a live selected-channel count
+  (`N selected`, highlighted when non-zero). It counts the channels that
+  will actually run, so it updates as nodes are checked/unchecked and
+  drops checked inactive channels excluded by **ACTIVE ONLY**; checked
+  unopened projects/sites are reported as `+ N unloaded` because their
+  channels are fetched when the run starts.
+- GUI shortcuts: `Ctrl+F` focuses the tree filter (selects existing
+  text), `Ctrl+Enter` starts when enabled, `Esc` cancels a running job
+  and `Ctrl+L` opens **Sign in**. The tree filter also has a clear
+  button, an accessible name and a no-match placeholder
+  (`No loaded nodes match “…”`) that points to the search/ACTIVE ONLY
+  state.
+- Activity log tints timestamps and level tags (`[INFO]` /
+  `[WARNING]` / `[ERROR]`) for faster scanning and has **Copy** /
+  **Clear** actions in the card header (disabled while empty).
+- Main window footer hint is stable; ACTIVE ONLY stats (`N hidden` /
+  `none hidden`) now sit next to the scope switch, whose off state has a
+  persistent border so it reads as a toggle.
+
+### Changed
+
+- Main window fits 960×640 screens: `setMinimumSize(960, 640)`; the
+  Options card form is grouped into **RUN** / **RULEBOX** / **OUTPUT**
+  sections inside a vertical scroll area (both stage toggles and the
+  attrs filter share one left edge; the export-stage dependency of
+  intermediate-stage is conveyed by the disabled state, tooltip and
+  confirmation prompt), and row labels size to their actual text so
+  `RULEBOX ATTRS` no longer clips. Log card can shrink and the right
+  column reflows; `Reload config` / `Caches…` are outlined buttons.
+- Login/session visibility: main header shows a session badge
+  (`● Signed in` / `○ Not signed in` / `Not connected`), the button is
+  labelled **Sign in**, and a persistent reason (`Select a channel` /
+  `Run in progress`) appears next to a disabled Start button. Login
+  dialog copy is unified on **Sign in** (`Sign in to Productsup`, `Sign
+  in`), with single-character ellipses throughout the UI; the brand-rail
+  footer fits at the 11px floor (`attrMapGetter · v0.5.0`).
+- Rulebox option wording aligned across stages: `Include export-stage
+  ruleboxes (adds Ruleboxes sheet)` (no longer marked slower; tooltip
+  notes export-stage fetching is quick) and `Include intermediate-stage
+  ruleboxes (slower)`.
+- Status bar de-duplicated: progress label shows `done / total channels`
+  (or `done / total feeds · done / total requests` during rulebox) and
+  the bar/label are hidden while idle and after a run finishes; the
+  status capsule shows stage only (`Running`, `Writing`, `Rulebox`,
+  `Done · 2m 14s`, `Done · N failed` warning style, `Failed` error,
+  `Cancelled`).
+- Empty states: Channels card shows a placeholder (not signed in,
+  loading, no projects, or load error) instead of a blank white tree;
+  Log shows a placeholder before the first line. Loading/no-project
+  states take precedence over "not signed in" when the project list
+  loads without a dataflow session. The tree placeholder is text-only
+  (the decorative icon tile was removed so it no longer competes with
+  the loading/status copy). No-match guidance in ACTIVE ONLY mode keeps
+  the expand-unloaded-nodes hint as well as the ACTIVE ONLY hint.
+- Header brand copy uses `_ElidedLabel` so the 960×640 window keeps all
+  action buttons visible without clipping header text; reusable helpers
+  (`_plural`, `_progress_count`, `_format_elapsed`, `_set_style_property`)
+  live in `ui/theme.py`, `_LogHighlighter` in `ui/widgets.py`; README
+  documents the QSyntaxHighlighter palette exception and the new icons
+  and test coverage.
+- Font-size floor raised to 11px across main window, login dialog and
+  cache dialog; operator hints use Segoe UI 12px; placeholder contrast
+  raised to `#6E685F` on light inputs (`#9C9589` on the dark log).
+
+### Documentation
+
+- README slimmed to quick start, GUI/CLI option table, outputs, and
+  configuration overview; Architecture, Configuration, GUI/CLI usage,
+  Rulebox details and Sign-in/session details moved to `docs/` and
+  checked against current behavior (progress text, reload conditions,
+  site-mapping list overflow, login messages, warning coverage and
+  architecture module/icon list).
+
+### Fixed
+
+- Tri-state tree parents (`PartiallyChecked`) are now visibly distinct
+  from unchecked: `QCheckBox::indicator:indeterminate` /
+  `QTreeView::indicator:indeterminate` draw a dark dash icon
+  (`ui/icons/dash.svg`, muted variant when disabled).
+- Starting a fetch/pipeline now shows the persistent `Run in progress`
+  reason next to the disabled Start button (previously only reachable
+  if code manually called the refresh); progress bar/label hide when
+  the worker finishes. Checked unloaded projects/sites no longer show
+  a misleading `0 selected` while Start is enabled, and the
+  intermediate-stage tooltip no longer says "Also fetch".
+- Fetch-failure and empty-pipeline paths now recompute Start state,
+  tooltip and disabled reason through `_refresh_start_enabled()`
+  instead of forcing Start enabled; progress labels use singular units
+  for a single item (`1 / 1 channel`, `1 / 1 feed`).
+- The `Not connected` badge tooltip and empty-tree detail now report
+  the actual bootstrap failure (missing/invalid credentials vs API
+  client initialization error) instead of always blaming credentials.
+- Async tree population and child-load failures now re-apply the
+  active search filter and no-match placeholder (`_populate_sites` and
+  `_on_child_load_failed` match `_populate_channels`), and child-load
+  failures recompute selection count / Start state.
+- Start is only enabled when at least one channel will actually run
+  (respecting ACTIVE ONLY) or checked unloaded projects/sites exist;
+  loaded sites/projects whose checked channels are all excluded no
+  longer enable a no-op Start with `0 selected` — the reason
+  `Select a channel` is shown instead. The Start tooltip now reports
+  API client-init failures instead of always pointing at
+  `credentials.json`, and the unreachable fallback tooltip branch was
+  removed.
+- Connection and session state no longer disagree: `Not connected`
+  takes precedence over `Signed in` in the header badge, signing in
+  while the API client is unavailable keeps the `Not connected` badge,
+  logs a warning, sets status `Not connected` (error) when idle and
+  notes the missing client in the summary; a config reload that rebuilds
+  a previously missing client refreshes the badge.
+- Cancelling a run keeps the `Cancelling…` status across trailing
+  stage signals, and signing in while a pipeline is running no longer
+  overwrites the running status with `Ready`.
+
 ## [v0.5.0] - 2026-12-25
 
 ### Added

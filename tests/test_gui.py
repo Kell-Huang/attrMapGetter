@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import threading
+import time
 import unittest
 import warnings
 from pathlib import Path
@@ -11,12 +13,15 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QApplication,
+        QFrame,
         QMessageBox,
+        QPushButton,
+        QScrollArea,
         QTreeWidgetItem,
     )
 
@@ -46,6 +51,7 @@ class GuiOptionTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="amg_gui_"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         # Keep tests offline: do not load real credentials or start API threads.
+        self._real_bootstrap = gui.AttrMapGetterWindow._bootstrap
         bootstrap = mock.patch.object(gui.AttrMapGetterWindow, "_bootstrap")
         bootstrap.start()
         self.addCleanup(bootstrap.stop)
@@ -262,8 +268,8 @@ class GuiOptionTests(unittest.TestCase):
             2, 5, make_selection("500", channel_name="Feed X"), "written"
         )
         self.assertEqual(window._progress_bar.value(), 40)
-        self.assertEqual(window._progress_label.text(), "2/5")
-        self.assertEqual(window._status_value.text(), "Writing 2/5")
+        self.assertEqual(window._progress_label.text(), "2 / 5 channels")
+        self.assertEqual(window._status_value.text(), "Writing")
         self.assertIn("[written]", window._log_view.toPlainText())
 
     def test_cancel_while_fetching_unloaded_channels_sets_event(self) -> None:
@@ -571,8 +577,10 @@ class GuiOptionTests(unittest.TestCase):
             window._refresh_login_button()
         self.assertEqual(
             window._login_button.toolTip(),
-            "Your session is active. Click to login again.",
+            "Session is active. Click to sign in again.",
         )
+        self.assertEqual(window._session_badge.text(), "● Signed in")
+        self.assertTrue(bool(window._session_badge.property("signedIn")))
         self.assertFalse(hasattr(window, "_log_session_expiry"))
         self.assertFalse(hasattr(window, "_check_session_before_start"))
 
@@ -841,9 +849,11 @@ class GuiOptionTests(unittest.TestCase):
             "[INFO] rulebox: 3 feed(s), 1200 export page(s) to fetch",
         )
         self.assertEqual(window._progress_bar.value(), 10)
-        self.assertIn("3/60", window._progress_label.text())
-        self.assertIn("120/1200", window._progress_label.text())
-        self.assertEqual(window._status_value.text(), "Rulebox 120/1200")
+        self.assertEqual(
+            window._progress_label.text(),
+            "3 / 60 feeds · 120 / 1200 requests",
+        )
+        self.assertEqual(window._status_value.text(), "Rulebox")
         log_text = window._log_view.toPlainText()
         self.assertIn("1200 export page", log_text)
         window._on_rulebox_progress(
@@ -1408,7 +1418,7 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(window._session_ok)
         text = info.call_args.args[2]
         self.assertIn("Auth file is now", text)
-        self.assertIn("missing; click Login", text)
+        self.assertIn("missing; click Sign in", text)
 
     def test_open_cache_manager_passes_current_out_dir_and_logs_clears(
         self,
@@ -1484,6 +1494,7 @@ class GuiOptionTests(unittest.TestCase):
         self.assertEqual(
             window._tree_hint.text(), main_window.DEFAULT_TREE_HINT
         )
+        self.assertTrue(window._active_only_count.isHidden())
         root = Path(__file__).resolve().parent.parent
         style = (root / "style.qss").read_text(encoding="utf-8")
         self.assertIn("QPushButton#scopeSwitch", style)
@@ -1506,15 +1517,16 @@ class GuiOptionTests(unittest.TestCase):
         self.assertFalse(project_item.isHidden())
         on_img = window._active_only_button.icon().pixmap(8, 8).toImage()
         self.assertNotEqual(on_img, off_img)
+        self.assertEqual(window._active_only_count.text(), "1 hidden")
+        self.assertFalse(window._active_only_count.isHidden())
         self.assertEqual(
-            window._tree_hint.text(),
-            "Active only: 1 inactive channel hidden and excluded "
-            "from the run.",
+            window._tree_hint.text(), main_window.DEFAULT_TREE_HINT
         )
 
         window._active_only_button.setChecked(False)
         self.app.processEvents()
         self.assertFalse(items["c2"].isHidden())
+        self.assertTrue(window._active_only_count.isHidden())
         self.assertEqual(
             window._tree_hint.text(), main_window.DEFAULT_TREE_HINT
         )
@@ -1533,6 +1545,13 @@ class GuiOptionTests(unittest.TestCase):
         self.assertTrue(items["c2"].isHidden())
         self.assertTrue(site_item.isHidden())
         self.assertTrue(project_item.isHidden())
+        self.assertIs(
+            window._tree_stack.currentWidget(), window._tree_empty_page
+        )
+        self.assertIn(
+            "expand a project or site", window._tree_empty_text.text()
+        )
+        self.assertIn("ACTIVE ONLY", window._tree_empty_text.text())
 
         window._search_edit.setText("main")
         QTest.qWait(300)
@@ -1555,18 +1574,12 @@ class GuiOptionTests(unittest.TestCase):
     def test_active_only_hides_channels_loaded_after_toggle(self) -> None:
         window = self._window()
         window._active_only_button.setChecked(True)
-        self.assertEqual(
-            window._tree_hint.text(),
-            "Active only: no inactive channels loaded.",
-        )
+        self.assertEqual(window._active_only_count.text(), "none hidden")
+        self.assertFalse(window._active_only_count.isHidden())
         _project, _site, items = self._seed_channels(window)
         self.assertTrue(items["c2"].isHidden())
         self.assertFalse(items["c1"].isHidden())
-        self.assertEqual(
-            window._tree_hint.text(),
-            "Active only: 1 inactive channel hidden and excluded "
-            "from the run.",
-        )
+        self.assertEqual(window._active_only_count.text(), "1 hidden")
 
     def test_active_only_excludes_checked_inactive_without_clearing_checks(
         self,
@@ -1676,9 +1689,9 @@ class GuiOptionTests(unittest.TestCase):
         ):
             window = self._window()
         self.assertTrue(window._active_only_button.isChecked())
+        self.assertEqual(window._active_only_count.text(), "none hidden")
         self.assertEqual(
-            window._tree_hint.text(),
-            "Active only: no inactive channels loaded.",
+            window._tree_hint.text(), main_window.DEFAULT_TREE_HINT
         )
         captured: list = []
         with mock.patch.object(
@@ -1734,6 +1747,746 @@ class GuiOptionTests(unittest.TestCase):
         self.assertEqual(gui.LoginDialog.__module__, "ui.login")
         self.assertEqual(gui._MainHeaderBand.__module__, "ui.widgets")
         self.assertEqual(gui.APP_VERSION, APP_VERSION)
+
+
+    def test_indeterminate_tree_indicator_has_visible_style(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        style = (root / "style.qss").read_text(encoding="utf-8")
+        self.assertIn("QTreeView::indicator:indeterminate {", style)
+        self.assertIn("QCheckBox::indicator:indeterminate,", style)
+        for name in ("dash.svg", "dash_muted.svg"):
+            icon = root / "ui" / "icons" / name
+            self.assertTrue(icon.exists())
+            self.assertIn("fill=", icon.read_text(encoding="utf-8"))
+
+        window = self._window()
+        project_item, site_item, items = self._seed_channels(window)
+        items["c1"].setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        self.assertEqual(site_item.checkState(0), Qt.PartiallyChecked)
+        self.assertEqual(project_item.checkState(0), Qt.PartiallyChecked)
+
+    def test_window_fits_small_screens_with_scrollable_grouped_options(
+        self,
+    ) -> None:
+        window = self._window()
+        window.show()
+        self.addCleanup(window.hide)
+        self.assertEqual(window.minimumSize().width(), 960)
+        self.assertEqual(window.minimumSize().height(), 640)
+        self.assertLessEqual(window.minimumSizeHint().height(), 640)
+        window.resize(1024, 640)
+        self.app.processEvents()
+        self.assertEqual((window.width(), window.height()), (1024, 640))
+
+        scroll = window.findChild(QScrollArea, "optionsScroll")
+        self.assertIsNotNone(scroll)
+        self.assertTrue(scroll.widgetResizable())
+
+        groups = [
+            label.text()
+            for label in window.findChildren(gui.QLabel, "optionGroupLabel")
+        ]
+        self.assertEqual(groups, ["RUN", "RULEBOX", "OUTPUT"])
+        labels = window.findChildren(gui.QLabel, "sectionLabel")
+        self.assertEqual(len(labels), 2)
+        for label in labels:
+            self.assertGreaterEqual(
+                label.minimumWidth(), label.sizeHint().width()
+            )
+
+        self.assertEqual(
+            window._rulebox_inter_check.text(),
+            "Include intermediate-stage ruleboxes (slower)",
+        )
+        self.assertEqual(
+            window._rulebox_check.text(),
+            "Include export-stage ruleboxes (adds Ruleboxes sheet)",
+        )
+        self.assertNotIn("slower", window._rulebox_check.text().lower())
+        self.assertIn("export-stage", window._rulebox_check.toolTip().lower())
+        self.assertNotIn(
+            "also fetch", window._rulebox_inter_check.toolTip().lower()
+        )
+        self.assertIn(
+            "requires export-stage", window._rulebox_inter_check.toolTip().lower()
+        )
+        self.assertTrue(window._reload_config_button.property("secondary"))
+        self.assertTrue(window._cache_button.property("secondary"))
+
+    def test_rulebox_stage_and_attr_options_share_left_edge(self) -> None:
+        window = self._window()
+        window.show()
+        self.addCleanup(window.hide)
+        self.app.processEvents()
+        x_export = window._rulebox_check.mapTo(window, QPoint(0, 0)).x()
+        self.assertEqual(
+            window._rulebox_inter_check.mapTo(window, QPoint(0, 0)).x(),
+            x_export,
+        )
+        self.assertEqual(
+            window._rulebox_attrs_label.mapTo(window, QPoint(0, 0)).x(),
+            x_export,
+        )
+
+    def test_window_fits_960_width_with_elided_header_labels(self) -> None:
+        window = self._window()
+        window.show()
+        self.addCleanup(window.hide)
+        window.resize(960, 640)
+        self.app.processEvents()
+        self.assertEqual((window.width(), window.height()), (960, 640))
+        header = window._session_badge.parentWidget()
+        self.assertLessEqual(header.minimumSizeHint().width(), 960)
+        for widget in (
+            window._login_button,
+            window._session_badge,
+            window._start_button,
+            window._cancel_button,
+        ):
+            right = widget.mapTo(window, QPoint(0, 0)).x() + widget.width()
+            self.assertLessEqual(right, window.width())
+            self.assertGreater(widget.width(), 0)
+        for name in ("headerKicker", "titleLabel", "subtitleLabel"):
+            label = window.findChild(gui.QLabel, name)
+            self.assertIsInstance(label, main_window._ElidedLabel)
+            self.assertTrue(label.full_text())
+            self.assertLessEqual(label.width(), 960)
+
+    def test_session_badge_and_start_reason_expose_blocking_state(self) -> None:
+        window = self._window()
+        self.assertEqual(window._login_button.text(), "Sign in")
+        self.assertIn("Not signed in", window._session_badge.text())
+        self.assertFalse(bool(window._session_badge.property("signedIn")))
+        self.assertTrue(window._start_reason.isHidden())
+
+        window._client = object()
+        window._refresh_start_enabled()
+        self.assertFalse(window._start_button.isEnabled())
+        self.assertEqual(
+            window._start_button.toolTip(), "Sign in to Productsup first."
+        )
+        self.assertTrue(window._start_reason.isHidden())
+
+        window._session_ok = True
+        window._refresh_login_button()
+        window._refresh_start_enabled()
+        self.assertEqual(window._session_badge.text(), "● Signed in")
+        self.assertTrue(bool(window._session_badge.property("signedIn")))
+        self.assertFalse(window._start_button.isEnabled())
+        self.assertEqual(window._start_reason.text(), "Select a channel")
+        self.assertFalse(window._start_reason.isHidden())
+
+        _project, _site, items = self._seed_channels(window)
+        self.assertEqual(window._start_reason.text(), "Select a channel")
+        items["c1"].setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        self.assertTrue(window._start_button.isEnabled())
+        self.assertTrue(window._start_reason.isHidden())
+
+        other = self._window()
+        other._bootstrap_attempted = True
+        other._projects_state = "error"
+        other._projects_error = "config/credentials.json is missing"
+        other._refresh_login_button()
+        self.assertEqual(other._session_badge.text(), "Not connected")
+
+    def test_starting_pipeline_shows_run_in_progress_reason(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        window._client = object()
+        window._session_ok = True
+        fake_worker = mock.MagicMock()
+        fake_worker.isRunning.return_value = False
+        opts = PipelineOptions(out_dir=self.tmp)
+        with mock.patch.object(
+            main_window, "PipelineWorker", return_value=fake_worker
+        ):
+            window._begin_pipeline([make_selection("500")], opts)
+        try:
+            self.assertFalse(window._start_button.isEnabled())
+            self.assertEqual(window._start_reason.text(), "Run in progress")
+            self.assertFalse(window._start_reason.isHidden())
+            self.assertEqual(
+                window._start_button.toolTip(),
+                "A pipeline is already running.",
+            )
+            self.assertEqual(
+                window._progress_label.text(), "0 / 1 channel"
+            )
+            fake_worker.start.assert_called_once()
+        finally:
+            window._on_worker_finished()
+
+    def test_fetch_failure_and_empty_pipeline_recompute_start_state(
+        self,
+    ) -> None:
+        window = self._window()
+        window._fetching_worker = True
+        with mock.patch.object(main_window, "_warning"):
+            window._on_fetch_channels_failed("boom")
+        self.assertFalse(window._fetching_worker)
+        self.assertEqual(window._status_value.text(), "Fetch failed")
+        self.assertFalse(window._start_button.isEnabled())
+        self.assertTrue(window._start_reason.isHidden())
+
+        window._client = object()
+        window._session_ok = True
+        window._refresh_start_enabled()
+        self.assertEqual(window._start_reason.text(), "Select a channel")
+        with mock.patch.object(main_window, "_information"):
+            window._begin_pipeline([], PipelineOptions(out_dir=self.tmp))
+        self.assertFalse(window._start_button.isEnabled())
+        self.assertEqual(window._start_reason.text(), "Select a channel")
+        self.assertFalse(window._cancel_button.isEnabled())
+
+    def test_tree_empty_state_log_placeholder_and_idle_status(self) -> None:
+        window = self._window()
+        self.assertIs(
+            window._tree_stack.currentWidget(), window._tree_empty_page
+        )
+        self.assertEqual(window._tree_empty_title.text(), "Not signed in")
+        self.assertIn("Sign in", window._tree_empty_text.text())
+        self.assertIsNone(
+            window._tree_empty_page.findChild(QFrame, "treeEmptyIconTile")
+        )
+        self.assertEqual(window._tree_empty_text.width(), 360)
+        self.assertTrue(window._log_view.placeholderText())
+        self.assertTrue(window._progress_bar.isHidden())
+        self.assertTrue(window._progress_label.isHidden())
+        self.assertEqual(window._progress_label.text(), "")
+        self.assertEqual(window._status_value.text(), "Idle")
+
+        window._session_ok = True
+        window._client = object()
+        window._projects_state = "loading"
+        window._update_tree_page()
+        self.assertEqual(window._tree_empty_title.text(), "Loading projects…")
+        window._projects_state = "loaded"
+        window._update_tree_page()
+        self.assertEqual(window._tree_empty_title.text(), "No projects yet")
+        window._projects_state = "error"
+        window._projects_error = "HTTP 500"
+        window._update_tree_page()
+        self.assertEqual(
+            window._tree_empty_title.text(), "Could not load projects"
+        )
+        self.assertEqual(window._tree_empty_text.text(), "HTTP 500")
+
+        window._session_ok = False
+        window._projects_state = "loading"
+        window._update_tree_page()
+        self.assertEqual(window._tree_empty_title.text(), "Loading projects…")
+        window._projects_state = "loaded"
+        window._update_tree_page()
+        self.assertEqual(window._tree_empty_title.text(), "No projects yet")
+
+        window._on_projects_loaded([Project(id="p1", name="Alpha")])
+        self.assertIs(window._tree_stack.currentWidget(), window._tree)
+
+    def test_log_highlighter_copy_and_clear_actions(self) -> None:
+        window = self._window()
+        self.assertFalse(window._log_copy_button.isEnabled())
+        self.assertFalse(window._log_clear_button.isEnabled())
+        window._log("WARNING", "something odd")
+        self.app.processEvents()
+        self.assertTrue(window._log_copy_button.isEnabled())
+        self.assertTrue(window._log_clear_button.isEnabled())
+        text = window._log_view.toPlainText()
+        self.assertIn("[WARNING]", text)
+
+        block = window._log_view.document().firstBlock()
+        colors = [
+            fmt.format.foreground().color().name()
+            for fmt in block.layout().formats()
+        ]
+        self.assertIn(main_window.LOG_TIMESTAMP_COLOR.lower(), colors)
+        self.assertIn(main_window.LOG_LEVEL_COLORS["WARNING"].lower(), colors)
+
+        QApplication.clipboard().clear()
+        window._on_copy_log_clicked()
+        self.assertEqual(QApplication.clipboard().text(), text)
+        window._on_clear_log_clicked()
+        self.app.processEvents()
+        self.assertEqual(window._log_view.toPlainText(), "")
+        self.assertFalse(window._log_copy_button.isEnabled())
+        self.assertFalse(window._log_clear_button.isEnabled())
+
+    def test_status_elapsed_and_failure_states(self) -> None:
+        from tests import make_selection
+
+        self.assertEqual(main_window._format_elapsed(45), "45s")
+        self.assertEqual(main_window._format_elapsed(134), "2m 14s")
+        self.assertEqual(main_window._format_elapsed(3720), "1h 02m")
+
+        window = self._window()
+        self.assertTrue(window._progress_label.isHidden())
+        ok = ChannelResult(
+            selection=make_selection("500", channel_name="Feed OK"),
+            rows=[["Imp", "R", "Inter", "Main Source"]],
+            has_export=False,
+        )
+        window._run_started_at = 866.0
+        with mock.patch.object(
+            main_window.time, "monotonic", return_value=1000.0
+        ):
+            window._on_succeeded([ok], [])
+        self.assertEqual(window._status_value.text(), "Done · 2m 14s")
+        self.assertEqual(window._status_value.property("status"), "done")
+        self.assertEqual(window._progress_label.text(), "1 / 1 channel")
+
+        reports = self.tmp / "reports"
+        reports.mkdir(parents=True, exist_ok=True)
+        window._active_reports_dir = reports
+        window._active_run_options = PipelineOptions(out_dir=self.tmp)
+        failed = ChannelResult(
+            selection=make_selection("501", channel_name="Bad"),
+            error="ERROR: boom",
+        )
+        window._run_started_at = 866.0
+        with mock.patch.object(
+            main_window.time, "monotonic", return_value=1000.0
+        ), mock.patch.object(
+            main_window, "_information_with_actions", return_value=None
+        ):
+            window._on_succeeded([ok, failed], [reports / "r.xlsx"])
+        self.assertEqual(
+            window._status_value.text(), "Done · 1 failed · 2m 14s"
+        )
+        self.assertEqual(window._status_value.property("status"), "warning")
+
+        failed2 = ChannelResult(
+            selection=make_selection("502", channel_name="Bad 2"),
+            error="ERROR: boom",
+        )
+        window._run_started_at = 866.0
+        with mock.patch.object(
+            main_window.time, "monotonic", return_value=1000.0
+        ), mock.patch.object(
+            main_window, "_warning_with_actions", return_value=None
+        ):
+            window._on_succeeded([failed, failed2], [])
+        self.assertEqual(window._status_value.text(), "Failed · 2m 14s")
+        self.assertEqual(window._status_value.property("status"), "error")
+        window._progress_bar.setVisible(True)
+        window._progress_label.setVisible(True)
+        window._on_worker_finished()
+        self.assertTrue(window._progress_bar.isHidden())
+        self.assertTrue(window._progress_label.isHidden())
+
+    def test_api_client_init_failure_badge_shows_actual_cause(self) -> None:
+        window = self._window()
+        creds = {
+            "token": "t",
+            "base_url": "https://api.example.test",
+            "dataflow_base_url": "https://df.example.test",
+        }
+        with mock.patch.object(
+            main_window, "load_credentials", return_value=creds
+        ), mock.patch.object(
+            main_window.pu_api,
+            "PuApiClient",
+            side_effect=ValueError("bad token"),
+        ), mock.patch.object(main_window, "_warning") as warning:
+            self._real_bootstrap(window)
+        self.assertEqual(window._session_badge.text(), "Not connected")
+        self.assertIn("API client init failed", window._session_badge.toolTip())
+        self.assertIn("bad token", window._session_badge.toolTip())
+        self.assertEqual(window._tree_empty_title.text(), "Not connected")
+        self.assertIn("API client init failed", window._tree_empty_text.text())
+        self.assertFalse(window._start_button.isEnabled())
+        self.assertIn(
+            "API client init failed", window._start_button.toolTip()
+        )
+        self.assertNotIn(
+            "Credentials are not ready", window._start_button.toolTip()
+        )
+        warning.assert_not_called()
+
+    def test_login_brand_meta_uses_compact_version_copy(self) -> None:
+        _worker, dialog = self._login_dialog()
+        meta = next(
+            label
+            for label in dialog._brand.findChildren(gui.QLabel)
+            if label.objectName() == "loginBrandMeta"
+        )
+        self.assertEqual(
+            meta.text(), f"{gui.APP_TITLE} · {gui.APP_VERSION}"
+        )
+        self.assertNotIn("  /  ", meta.text())
+        self.assertLess(
+            len(meta.text()),
+            len(f"{gui.APP_TITLE}  /  {gui.APP_VERSION}"),
+        )
+
+    def test_progress_labels_pluralize_single_channel_and_feed(self) -> None:
+        from tests import make_selection
+
+        window = self._window()
+        window._on_progress(
+            1, 1, make_selection("500", channel_name="Feed"), "cached"
+        )
+        self.assertEqual(window._progress_label.text(), "1 / 1 channel")
+        window._on_progress(
+            2, 5, make_selection("500", channel_name="Feed"), "cached"
+        )
+        self.assertEqual(window._progress_label.text(), "2 / 5 channels")
+        window._on_rulebox_progress(1, 1, 1, 1, "")
+        self.assertEqual(
+            window._progress_label.text(),
+            "1 / 1 feed · 1 / 1 request",
+        )
+        window._on_rulebox_progress(2, 60, 3, 10, "")
+        self.assertEqual(
+            window._progress_label.text(),
+            "2 / 60 feeds · 3 / 10 requests",
+        )
+
+    def test_search_no_match_shortcuts_and_copy_consistency(self) -> None:
+        window = self._window()
+        self.assertTrue(window._search_edit.isClearButtonEnabled())
+        self.assertEqual(
+            window._search_edit.accessibleName(), "Filter channels"
+        )
+        placeholder = window._search_edit.placeholderText()
+        self.assertIn("loaded", placeholder.lower())
+        self.assertNotIn("...", placeholder)
+        for button in window.findChildren(QPushButton):
+            self.assertNotIn(" ...", button.text())
+        self.assertEqual(window._cache_button.text(), "Caches…")
+
+        keys = {shortcut.key().toString() for shortcut in window._shortcuts}
+        self.assertEqual(
+            keys, {"Ctrl+F", "Ctrl+Return", "Ctrl+Enter", "Esc", "Ctrl+L"}
+        )
+        with mock.patch.object(window, "_on_start_clicked") as start:
+            window._shortcut_start_pipeline()
+            start.assert_not_called()
+        window._start_button.setEnabled(True)
+        with mock.patch.object(window, "_on_start_clicked") as start:
+            window._shortcut_start_pipeline()
+            start.assert_called_once()
+        window._cancel_button.setEnabled(True)
+        with mock.patch.object(window, "_on_cancel_clicked") as cancel:
+            window._shortcut_cancel_pipeline()
+            cancel.assert_called_once()
+
+        _project, _site, items = self._seed_channels(window)
+        window._search_edit.setText("zzz")
+        window._flush_search()
+        self.app.processEvents()
+        self.assertIs(
+            window._tree_stack.currentWidget(), window._tree_empty_page
+        )
+        self.assertIn("No loaded nodes match", window._tree_empty_title.text())
+        self.assertIn("zzz", window._tree_empty_title.text())
+        window._search_edit.setText("main")
+        window._flush_search()
+        self.app.processEvents()
+        self.assertIs(window._tree_stack.currentWidget(), window._tree)
+        self.assertFalse(items["c1"].isHidden())
+
+        _worker, dialog = self._login_dialog()
+        self.assertEqual(dialog.windowTitle(), "Sign in to Productsup")
+        self.assertEqual(dialog._heading.text(), "Sign in to Productsup")
+        self.assertEqual(dialog._primary_btn.text(), "Sign in")
+        dialog.show_step(gui.pu_login.LoginStep(kind="username"))
+        self.assertEqual(dialog._primary_btn.text(), "Sign in")
+        self.assertEqual(dialog._eyebrow.text(), "SIGN IN")
+
+    def test_selection_count_tracks_checks_and_active_only(self) -> None:
+        window = self._window()
+        self.assertEqual(window._selection_count.text(), "0 selected")
+        self.assertFalse(bool(window._selection_count.property("active")))
+        _project, site_item, items = self._seed_channels(window)
+
+        items["c1"].setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        self.assertEqual(window._selection_count.text(), "1 selected")
+        self.assertTrue(bool(window._selection_count.property("active")))
+        self.assertEqual(site_item.checkState(0), Qt.PartiallyChecked)
+
+        items["c2"].setCheckState(0, Qt.Checked)
+        items["c3"].setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        self.assertEqual(window._selection_count.text(), "3 selected")
+        self.assertEqual(site_item.checkState(0), Qt.Checked)
+
+        window._active_only_button.setChecked(True)
+        self.app.processEvents()
+        self.assertEqual(window._selection_count.text(), "2 selected")
+        self.assertIn("ACTIVE ONLY", window._selection_count.toolTip())
+        self.assertIn("1 checked inactive", window._selection_count.toolTip())
+
+        window._active_only_button.setChecked(False)
+        site_item.setCheckState(0, Qt.Unchecked)
+        self.app.processEvents()
+        self.assertEqual(window._selection_count.text(), "0 selected")
+        self.assertFalse(bool(window._selection_count.property("active")))
+
+        site_item.setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        self.assertEqual(window._selection_count.text(), "3 selected")
+
+    def test_selection_count_reports_checked_unloaded_containers(self) -> None:
+        window = self._window()
+        window._client = object()
+        window._session_ok = True
+        window._on_projects_loaded([Project(id="p1", name="Alpha")])
+        project_item = window._tree.topLevelItem(0)
+        project_item.setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        self.assertEqual(
+            window._selection_count.text(), "0 selected + 1 unloaded"
+        )
+        self.assertTrue(bool(window._selection_count.property("active")))
+        self.assertIn(
+            "unloaded", window._selection_count.toolTip().lower()
+        )
+        self.assertTrue(window._start_button.isEnabled())
+
+    def test_populate_sites_reapplies_active_search_filter(self) -> None:
+        window = self._window()
+        project = Project(id="p1", name="Alpha Project")
+        window._on_projects_loaded([project])
+        project_item = window._tree.topLevelItem(0)
+        window._search_edit.setText("Site One")
+        window._flush_search()
+        self.app.processEvents()
+        self.assertIs(
+            window._tree_stack.currentWidget(), window._tree_empty_page
+        )
+        self.assertIn("No loaded nodes match", window._tree_empty_title.text())
+
+        site = Site(id="s1", title="Site One", project_id="p1")
+        window._populate_sites(project_item, project, [site])
+        self.app.processEvents()
+        site_item = project_item.child(0)
+        self.assertFalse(project_item.isHidden())
+        self.assertFalse(site_item.isHidden())
+        self.assertIs(window._tree_stack.currentWidget(), window._tree)
+
+    def test_child_load_failure_reapplies_filter_and_pending_state(
+        self,
+    ) -> None:
+        window = self._window()
+        window._client = object()
+        window._session_ok = True
+        window._refresh_login_button()
+        window._on_projects_loaded([Project(id="p1", name="Alpha Project")])
+        project_item = window._tree.topLevelItem(0)
+        project_item.setCheckState(0, Qt.Checked)
+        self.assertTrue(window._start_button.isEnabled())
+        self.assertEqual(
+            window._selection_count.text(), "0 selected + 1 unloaded"
+        )
+
+        window._search_edit.setText("Error")
+        window._flush_search()
+        self.app.processEvents()
+        self.assertIs(
+            window._tree_stack.currentWidget(), window._tree_empty_page
+        )
+
+        window._on_child_load_failed(project_item, "boom")
+        self.app.processEvents()
+        error_item = project_item.child(0)
+        self.assertEqual(error_item.text(0), "Error: boom")
+        self.assertFalse(error_item.isHidden())
+        self.assertFalse(project_item.isHidden())
+        self.assertIs(window._tree_stack.currentWidget(), window._tree)
+        self.assertEqual(window._selection_count.text(), "0 selected")
+        self.assertFalse(window._start_button.isEnabled())
+        self.assertEqual(window._start_reason.text(), "Select a channel")
+        self.assertFalse(window._start_reason.isHidden())
+
+    def test_start_disabled_when_only_checked_channels_are_excluded(
+        self,
+    ) -> None:
+        window = self._window()
+        window._client = object()
+        window._session_ok = True
+        window._refresh_login_button()
+        project = Project(id="p1", name="Alpha Project")
+        site = Site(id="s1", title="Site One", project_id="p1")
+        window._on_projects_loaded([project])
+        project_item = window._tree.topLevelItem(0)
+        window._populate_sites(project_item, project, [site])
+        site_item = project_item.child(0)
+        inactive = Channel(
+            id="c9",
+            name="Legacy feed",
+            site_id="s1",
+            site_name="Site One",
+            project_id="p1",
+            project_name="Alpha Project",
+            url="https://example.test/legacy.xml",
+            fmt="xml",
+            active=False,
+        )
+        window._populate_channels(site_item, site, [inactive])
+        site_item.setCheckState(0, Qt.Checked)
+        self.app.processEvents()
+        self.assertTrue(window._start_button.isEnabled())
+        self.assertEqual(window._selection_count.text(), "1 selected")
+
+        window._active_only_button.setChecked(True)
+        self.app.processEvents()
+        self.assertEqual(window._selection_count.text(), "0 selected")
+        self.assertFalse(bool(window._selection_count.property("active")))
+        self.assertIn("ACTIVE ONLY", window._selection_count.toolTip())
+        self.assertFalse(window._start_button.isEnabled())
+        self.assertEqual(window._start_reason.text(), "Select a channel")
+        self.assertFalse(window._start_reason.isHidden())
+
+    def test_login_success_while_not_connected_keeps_badge_consistent(
+        self,
+    ) -> None:
+        window = self._window()
+        window._bootstrap_attempted = True
+        window._set_projects_state(
+            "error", "config/credentials.json is missing or invalid."
+        )
+        window._refresh_login_button()
+        self.assertEqual(window._session_badge.text(), "Not connected")
+
+        with mock.patch.object(main_window, "_information") as info:
+            window._on_login_finished(
+                {
+                    "auth_file": "pu_auth.json",
+                    "email": "user@example.test",
+                    "cookies": ["sid"],
+                    "message": "",
+                }
+            )
+            self.app.processEvents()
+        self.assertTrue(window._session_ok)
+        self.assertIsNone(window._client)
+        self.assertEqual(window._session_badge.text(), "Not connected")
+        self.assertFalse(bool(window._session_badge.property("signedIn")))
+        self.assertIn("credentials", window._session_badge.toolTip())
+        self.assertEqual(window._tree_empty_title.text(), "Not connected")
+        self.assertEqual(window._status_value.text(), "Not connected")
+        self.assertEqual(window._status_value.property("status"), "error")
+        self.assertIn(
+            "API client is not ready", window._log_view.toPlainText()
+        )
+        summary = info.call_args.args[2]
+        self.assertIn("not ready", summary.lower())
+
+    def test_reload_config_recovered_client_refreshes_badge(self) -> None:
+        import copy
+
+        old = main_window.pu_settings.load_settings()
+        new = copy.deepcopy(old)
+        new["hosts"]["api_base_url"] = "https://api.example.test"
+        window = self._window()
+        window._bootstrap_attempted = True
+        window._set_projects_state(
+            "error", "config/credentials.json is missing"
+        )
+        window._refresh_login_button()
+        self.assertEqual(window._session_badge.text(), "Not connected")
+        creds = {
+            "token": "new-token",
+            "base_url": "https://api.example.test",
+            "dataflow_base_url": old["hosts"]["dataflow_base_url"],
+        }
+        with mock.patch.object(
+            main_window.pu_settings, "snapshot_settings", return_value=old
+        ), mock.patch.object(
+            main_window.pu_settings, "reload_settings", return_value=new
+        ), mock.patch.object(
+            main_window, "load_credentials", return_value=creds
+        ), mock.patch.object(
+            window, "_load_projects"
+        ) as load_projects, mock.patch.object(
+            main_window, "_information"
+        ):
+            window._on_reload_config_clicked()
+        load_projects.assert_called_once_with()
+        self.assertIsNotNone(window._client)
+        self.assertEqual(window._session_badge.text(), "○ Not signed in")
+        self.assertNotIn("missing", window._session_badge.toolTip())
+
+    def test_cancel_status_survives_later_pipeline_stages(self) -> None:
+        window = self._window()
+        window._client = object()
+        window._session_ok = True
+        window._worker = mock.MagicMock()
+        window._cancel_button.setEnabled(True)
+        window._on_cancel_clicked()
+        self.assertEqual(window._status_value.text(), "Cancelling…")
+
+        window._on_stage(main_window.STAGE_PARSING)
+        window._on_stage(main_window.STAGE_WRITING)
+        self.assertEqual(window._status_value.text(), "Cancelling…")
+        self.assertEqual(window._status_value.property("status"), "running")
+
+        window._on_worker_finished()
+        self.assertFalse(window._cancel_requested)
+        window._on_stage(main_window.STAGE_PARSING)
+        self.assertEqual(window._status_value.text(), "Parsing HTML")
+
+    def test_login_success_during_pipeline_keeps_running_status(self) -> None:
+        window = self._window()
+        window._client = object()
+        window._worker = mock.MagicMock()
+        window._set_status_value("Rulebox", "running")
+        with mock.patch.object(
+            window, "_load_projects"
+        ), mock.patch.object(main_window, "_information"):
+            window._on_login_finished(
+                {
+                    "auth_file": "pu_auth.json",
+                    "email": "user@example.test",
+                    "cookies": ["sid"],
+                    "message": "",
+                }
+            )
+            self.app.processEvents()
+        self.assertTrue(window._session_ok)
+        self.assertEqual(window._status_value.text(), "Rulebox")
+        self.assertEqual(window._status_value.property("status"), "running")
+        self.assertEqual(window._session_badge.text(), "● Signed in")
+
+    def test_stylesheet_font_floor_and_ui_tokens(self) -> None:
+        style = (
+            Path(__file__).resolve().parent.parent / "style.qss"
+        ).read_text(encoding="utf-8")
+        sizes = [int(value) for value in re.findall(r"font-size:\s*(\d+)px", style)]
+        self.assertTrue(sizes)
+        self.assertGreaterEqual(min(sizes), 11)
+        squashed = re.sub(r"\s+", " ", style)
+        for token in (
+            "QTreeView::indicator:indeterminate {",
+            "#mainHeader QLabel#sessionBadge {",
+            "#mainHeader QLabel#startReason {",
+            "QScrollArea#optionsScroll {",
+            "QLabel#optionGroupLabel {",
+            "QLabel#selectionCount {",
+            "QLabel#selectionCount[active=\"true\"] {",
+            "QWidget#treeEmptyState {",
+            "#statusValue[status=\"warning\"] {",
+            "placeholder-text-color: #9C9589;",
+        ):
+            self.assertIn(token, style)
+        self.assertIn(
+            "QPushButton#scopeSwitch { background-color: #F6F1E8; "
+            "color: #4C473F; border: 2px solid #CFC8BD;",
+            squashed,
+        )
+        self.assertEqual(
+            len(
+                re.findall(
+                    r"placeholder-text-color:\s*#6E685F",
+                    style,
+                    flags=re.IGNORECASE,
+                )
+            ),
+            2,
+        )
 
 
 @unittest.skipUnless(HAS_GUI, "PySide6 / offscreen GUI not available")

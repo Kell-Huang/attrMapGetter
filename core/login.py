@@ -553,7 +553,7 @@ class LoginFlow:
 
     def start(self) -> LoginStep:
         if self._started:
-            return self._fail("Login flow has already started.")
+            return self._fail("Sign-in flow has already started.")
         self._started = True
         try:
             resp = request_with_retry(
@@ -570,7 +570,7 @@ class LoginFlow:
 
     def submit(self, value: str) -> LoginStep:
         if self._pending is None:
-            return self._fail("There is no pending login step to submit.")
+            return self._fail("There is no pending sign-in step to submit.")
         kind = self._pending["kind"]
         form = self._pending["form"]
         where = self._pending["where"]
@@ -654,7 +654,7 @@ class LoginFlow:
         if form is None or not form.get("action"):
             if self._pending and self._pending.get("raw_html"):
                 self._dump_debug(self._pending["raw_html"])
-            return self._fail("Login form is missing an action URL.")
+            return self._fail("Sign-in form is missing an action URL.")
         action = urljoin(page_url or where or self.url, html.unescape(form["action"]))
         try:
             return request_with_retry(
@@ -674,7 +674,7 @@ class LoginFlow:
     def _advance(self, resp: requests.Response, submitted_kind: str | None = None) -> LoginStep:
         self._steps += 1
         if self._steps > MAX_STEPS:
-            return self._fail("Too many login steps; aborted.")
+            return self._fail("Too many sign-in steps; aborted.")
 
         if _is_authed_response(resp) and (
             resp.status_code == 200
@@ -696,7 +696,7 @@ class LoginFlow:
 
         if kind == "unknown":
             self._dump_debug(resp.text)
-            detail = f"Unrecognized login page: {where}"
+            detail = f"Unrecognized sign-in page: {where}"
             if parsed.title:
                 detail += f", title: {parsed.title}"
             if err:
@@ -707,7 +707,7 @@ class LoginFlow:
             options = _choice_options(parsed)
             if not options:
                 self._dump_debug(resp.text)
-                return self._fail("Unrecognized login step: no selectable options.")
+                return self._fail("Unrecognized sign-in step: no selectable options.")
             preferred = _preferred_option(options)
             if preferred is not None:
                 resp2 = self._submit_choice(preferred, resp.url, where)

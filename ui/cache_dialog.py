@@ -143,7 +143,7 @@ class CacheManagerDialog(QDialog):
         self._refresh_button.clicked.connect(self._on_refresh_clicked)
         self._open_button = _make_flat_button("Open output folder")
         self._open_button.clicked.connect(self._on_open_folder_clicked)
-        self._clear_button = _make_secondary_button("Clear selected ...")
+        self._clear_button = _make_secondary_button("Clear selected…")
         self._clear_button.clicked.connect(self._on_clear_clicked)
         # A little horizontal slack so the label never clips under larger
         # font metrics (the dialog also sizes itself to fit the row).

@@ -196,6 +196,41 @@ def _qcolor(value: object) -> QColor | None:
     return color if color.isValid() else None
 
 
+def _set_style_property(widget: QWidget, name: str, value: object) -> None:
+    """Set a dynamic QSS property and repolish only when it changed."""
+    if widget.property(name) == value:
+        return
+    widget.setProperty(name, value)
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    """Return the singular unit for one item, otherwise the plural form."""
+    if count == 1:
+        return singular
+    return plural if plural is not None else f"{singular}s"
+
+
+def _progress_count(done: int, total: int, singular: str) -> str:
+    """Progress text with a singular/plural unit (e.g. ``1 / 1 channel``)."""
+    return f"{done} / {total} {_plural(total, singular)}"
+
+
+def _format_elapsed(seconds: float) -> str:
+    """Human-readable run duration (e.g. ``45s``, ``2m 14s``, ``1h 02m``)."""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        minutes, secs = divmod(total, 60)
+        return f"{minutes}m {secs:02d}s"
+    hours, rem = divmod(total, 3600)
+    minutes = rem // 60
+    return f"{hours}h {minutes:02d}m"
+
+
 def _load_stylesheet(app: QApplication) -> None:
     style_file = resolve_path(section("paths")["style_file"])
     if style_file.exists():

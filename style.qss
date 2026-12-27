@@ -45,7 +45,7 @@ QSplitter#mainSplitter::handle {
 QLabel#headerKicker {
     color: #FF8B5A;
     font-family: "Consolas";
-    font-size: 10px;
+    font-size: 11px;
 }
 QLabel#titleLabel {
     color: #FAF7F1;
@@ -88,6 +88,26 @@ QLabel#versionLabel {
 #mainHeader QPushButton[secondary="true"]:disabled {
     color: #6F695F;
     border-color: #35302B;
+}
+#mainHeader QLabel#sessionBadge {
+    color: #D9A36E;
+    font-family: "Consolas";
+    font-size: 11px;
+    border: 1px solid #4A3A2E;
+    border-radius: 11px;
+    background-color: rgba(255, 255, 255, 6);
+    padding: 4px 10px;
+}
+#mainHeader QLabel#sessionBadge[signedIn="true"] {
+    color: #8FE0A0;
+    border-color: #2F5539;
+    background-color: rgba(80, 200, 110, 22);
+}
+#mainHeader QLabel#startReason {
+    color: #D9A36E;
+    font-family: "Segoe UI";
+    font-size: 12px;
+    padding-right: 2px;
 }
 /* Login switches to a flat button once a session is active. */
 #mainHeader QPushButton[flat="true"] {
@@ -153,7 +173,7 @@ QFrame#cardIconTile {
 QLabel#cardEyebrow {
     color: #B54512;
     font-family: "Consolas";
-    font-size: 9px;
+    font-size: 11px;
 }
 QFrame[card="true"] QLabel[panelTitle="true"] {
     color: #161513;
@@ -270,20 +290,21 @@ QPushButton[flat="true"]:disabled {
 }
 
 /* Scope switch (Channels card): ACTIVE ONLY filter toggle.
-   Soft cream pill; border only appears on hover/focus; checked = ink. */
+   Soft cream pill with a persistent hairline border so it reads as a
+   control, not a static chip; checked = ink. */
 QPushButton#scopeSwitch {
     background-color: #F6F1E8;
-    color: #68635A;
-    border: 2px solid transparent;
+    color: #4C473F;
+    border: 2px solid #CFC8BD;
     border-radius: 6px;
     padding: 4px 10px;
     font-family: "Consolas";
-    font-size: 10px;
+    font-size: 11px;
     outline: none;
 }
 QPushButton#scopeSwitch:hover {
-    background-color: #F1ECE3;
-    border-color: #D6D0C6;
+    background-color: #EFE9DF;
+    border-color: #B8B0A4;
     color: #161513;
 }
 QPushButton#scopeSwitch:pressed {
@@ -312,6 +333,12 @@ QPushButton#scopeSwitch:disabled {
     border-color: #E2DDD4;
     color: #A8A196;
 }
+QLabel#scopeCount {
+    color: #68635A;
+    font-family: "Consolas";
+    font-size: 11px;
+    padding: 2px 2px;
+}
 
 /* ==============================================================================
    Inputs & Search
@@ -328,7 +355,7 @@ QLineEdit, QComboBox {
     selection-color: #FFFFFF;
 }
 QLineEdit {
-    placeholder-text-color: #8A847A;
+    placeholder-text-color: #6E685F;
 }
 QLineEdit:hover, QComboBox:hover {
     border-color: #B9B2A6;
@@ -372,6 +399,23 @@ QComboBox QAbstractItemView {
 #searchInput:focus {
     background: #FFFFFF;
     border: 1px solid #FF611E;
+}
+
+/* Options card: grouped, scrollable form so small screens can shrink. */
+QScrollArea#optionsScroll {
+    background: transparent;
+    border: none;
+}
+QScrollArea#optionsScroll > QWidget > QWidget,
+QWidget#optionsViewport,
+QWidget#optionsForm {
+    background: transparent;
+}
+QLabel#optionGroupLabel {
+    color: #8A847A;
+    font-family: "Consolas";
+    font-size: 11px;
+    padding-top: 2px;
 }
 
 /* ==============================================================================
@@ -421,6 +465,34 @@ QTreeWidget::item:selected {
     font-weight: 600;
 }
 
+/* Empty / no-match page shown in place of the tree. */
+QWidget#treeEmptyState {
+    background: transparent;
+}
+QLabel#treeEmptyTitle {
+    color: #161513;
+    font-family: "Bahnschrift SemiBold";
+    font-size: 16px;
+}
+QLabel#treeEmptyText {
+    color: #6E685F;
+    font-family: "Segoe UI";
+    font-size: 12px;
+}
+QLabel#selectionCount {
+    color: #68635A;
+    font-family: "Consolas";
+    font-size: 11px;
+    padding: 3px 10px;
+    border-radius: 4px;
+    background: #EFEBE3;
+}
+QLabel#selectionCount[active="true"] {
+    background: #FBE9DF;
+    color: #B14616;
+    font-weight: 600;
+}
+
 /* ==============================================================================
    Checkbox & Tree Widget Indicators
    ============================================================================== */
@@ -461,6 +533,19 @@ QTreeView::indicator:checked {
     border: 1.5px solid #161513;
     image: url(ui/icons/check_light.svg);
 }
+/* Tri-state partial selection (some children checked). */
+QCheckBox::indicator:indeterminate,
+QTreeView::indicator:indeterminate {
+    background: #FFFFFF;
+    border: 1.5px solid #161513;
+    image: url(ui/icons/dash.svg);
+}
+QCheckBox::indicator:indeterminate:disabled,
+QTreeView::indicator:indeterminate:disabled {
+    background: #F4F1EB;
+    border-color: #A8A196;
+    image: url(ui/icons/dash_muted.svg);
+}
 
 QCheckBox::indicator:disabled,
 QTreeView::indicator:disabled {
@@ -479,13 +564,13 @@ QTreeView::indicator:checked:disabled {
    ============================================================================== */
 QLabel#hintLabel {
     color: #6E685F;
-    font-family: "Consolas";
-    font-size: 10px;
+    font-family: "Segoe UI";
+    font-size: 12px;
 }
 QLabel#sectionLabel {
     color: #5A554D;
     font-family: "Consolas";
-    font-size: 10px;
+    font-size: 11px;
 }
 QLabel#sectionLabel:disabled {
     color: #A8A196;
@@ -502,6 +587,7 @@ QLabel#sectionLabel:disabled {
     selection-background-color: #C2410C;
     selection-color: #FFFFFF;
     outline: none;
+    placeholder-text-color: #9C9589;
 }
 
 /* ==============================================================================
@@ -533,7 +619,7 @@ QProgressBar#progressBar::chunk {
 /* Status Value (Compact Tag style) */
 #statusValue {
     font-family: "Consolas";
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     padding: 3px 10px;
     border-radius: 4px;
@@ -551,6 +637,10 @@ QProgressBar#progressBar::chunk {
 #statusValue[status="done"] {
     background: #E9F2E4;
     color: #2F5D2B;
+}
+#statusValue[status="warning"] {
+    background: #FDF1DE;
+    color: #8A4B0B;
 }
 #statusValue[status="error"] {
     background: #FBEAE6;
@@ -656,17 +746,17 @@ QDialog#loginDialog QLabel#loginBrandName {
 QDialog#loginDialog QLabel#loginBrandKicker {
     color: #FF8B5A;
     font-family: "Consolas";
-    font-size: 9px;
+    font-size: 11px;
 }
 QDialog#loginDialog QLabel#loginBrandMeta {
     color: #8B857A;
     font-family: "Consolas";
-    font-size: 9px;
+    font-size: 11px;
 }
 QDialog#loginDialog QLabel#loginStepCounter {
     color: #FF8B5A;
     font-family: "Consolas";
-    font-size: 10px;
+    font-size: 11px;
 }
 QDialog#loginDialog QLabel#loginStepTitle {
     color: #FAF7F1;
@@ -681,7 +771,7 @@ QDialog#loginDialog QLabel#loginStepCaption {
 QDialog#loginDialog QLabel#loginEyebrow {
     color: #B54512;
     font-family: "Consolas";
-    font-size: 10px;
+    font-size: 11px;
 }
 QDialog#loginDialog QLabel#loginHeading {
     color: #161513;
@@ -696,12 +786,12 @@ QDialog#loginDialog QLabel#loginHint {
 QDialog#loginDialog QLabel[fieldLabel="true"] {
     color: #5A554D;
     font-family: "Segoe UI Semibold";
-    font-size: 10px;
+    font-size: 11px;
 }
 QDialog#loginDialog QLabel#loginFieldNote {
     color: #6E685F;
     font-family: "Consolas";
-    font-size: 10px;
+    font-size: 11px;
 }
 
 /* Inputs */
@@ -719,7 +809,7 @@ QDialog#loginDialog QComboBox {
     selection-color: #FFFFFF;
 }
 QDialog#loginDialog QLineEdit {
-    placeholder-text-color: #8A847A;
+    placeholder-text-color: #6E685F;
 }
 QDialog#loginDialog QLineEdit:hover,
 QDialog#loginDialog QComboBox:hover {
@@ -878,7 +968,7 @@ QDialog#cacheDialog QLabel#cachePath {
 QDialog#cacheDialog QLabel#cacheColumnHeader {
     color: #B54512;
     font-family: "Consolas";
-    font-size: 9px;
+    font-size: 11px;
 }
 QDialog#cacheDialog QLabel#cacheSummary {
     color: #3F3A33;

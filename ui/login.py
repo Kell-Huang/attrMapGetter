@@ -149,7 +149,7 @@ class LoginWorker(QThread):
         if self._cancelled.is_set():
             return
         if step.kind == "error":
-            self.failed.emit(step.error or step.message or "Login failed")
+            self.failed.emit(step.error or step.message or "Sign in failed")
             return
         self.finished_ok.emit(
             {
@@ -176,7 +176,7 @@ class LoginDialog(QDialog):
             "Credentials",
             "Sign in with your Productsup email and password.",
             "SIGN IN",
-            "Login to Productsup",
+            "Sign in to Productsup",
             "Enter your Productsup email and password.",
         ),
         "otp": (
@@ -223,7 +223,7 @@ class LoginDialog(QDialog):
         self._validated_fields: list[QLineEdit] = []
         self._worker.step_required.connect(self.show_step)
         self.setObjectName("loginDialog")
-        self.setWindowTitle("Login to Productsup")
+        self.setWindowTitle("Sign in to Productsup")
         self.setWindowIcon(_app_icon())
         self.setModal(True)
         self.setMinimumWidth(640)
@@ -252,7 +252,7 @@ class LoginDialog(QDialog):
         col.addWidget(self._eyebrow)
         col.addSpacing(8)
 
-        self._heading = QLabel("Login to Productsup", content)
+        self._heading = QLabel("Sign in to Productsup", content)
         self._heading.setObjectName("loginHeading")
         self._heading.setWordWrap(True)
         col.addWidget(self._heading)
@@ -405,7 +405,7 @@ class LoginDialog(QDialog):
         self._cancel_btn.setAutoDefault(False)
         self._cancel_btn.setDefault(False)
         self._cancel_btn.clicked.connect(self.reject)
-        self._primary_btn = QPushButton("Login")
+        self._primary_btn = QPushButton("Sign in")
         self._primary_btn.setObjectName("loginPrimary")
         self._primary_btn.setMinimumWidth(108)
         self._primary_btn.setAutoDefault(False)
@@ -588,7 +588,7 @@ class LoginDialog(QDialog):
         if step.kind in ("username", "password"):
             self._show_panel("login")
             self._apply_step_copy("login")
-            self._primary_btn.setText("Login")
+            self._primary_btn.setText("Sign in")
             if not self._email_edit.text().strip() and self._worker.email:
                 self._email_edit.setText(self._worker.email)
             self._password_edit.clear()
@@ -689,7 +689,7 @@ class LoginDialog(QDialog):
                 self._password_edit.setFocus()
                 return
             self._effective_password = password
-            self._set_busy(True, "Verifying your account ...")
+            self._set_busy(True, "Verifying your account…")
             if not self._started:
                 self._started = True
                 self._worker.set_credentials(email, password)
@@ -704,7 +704,7 @@ class LoginDialog(QDialog):
                 )
                 self._otp_edit.setFocus()
                 return
-            self._set_busy(True, "Verifying code ...")
+            self._set_busy(True, "Verifying code…")
             self._worker.submit_value(code)
         elif self._mode == "password_reset":
             new_password = self._new_password_edit.text()
@@ -723,11 +723,11 @@ class LoginDialog(QDialog):
                 self._confirm_password_edit.setFocus()
                 return
             self._effective_password = new_password
-            self._set_busy(True, "Saving new password ...")
+            self._set_busy(True, "Saving new password…")
             self._worker.submit_value(new_password)
         elif self._mode == "select":
             if self._select_combo.count() == 0:
                 self._set_error("No verification method available.")
                 return
-            self._set_busy(True, "Submitting ...")
+            self._set_busy(True, "Submitting…")
             self._worker.submit_value(str(self._select_combo.currentIndex() + 1))

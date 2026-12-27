@@ -7,24 +7,88 @@ apply when the stylesheet is not loaded.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
-from PySide6.QtCore import Property, QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen
+from PySide6.QtCore import (
+    QEvent,
+    Property,
+    QRect,
+    QRectF,
+    QRegularExpression,
+    QSize,
+    Qt,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPen,
+    QSyntaxHighlighter,
+    QTextCharFormat,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from .theme import APP_TITLE, APP_VERSION, _app_icon, _qcolor, _set_tracking
 
+# QSyntaxHighlighter formats cannot be addressed by QSS; keep these in sync
+# with the dark #logTextEdit palette in style.qss.
+LOG_LEVEL_COLORS = {
+    "INFO": "#9DB3C7",
+    "WARNING": "#F2B45C",
+    "ERROR": "#FF8B75",
+}
+LOG_TIMESTAMP_COLOR = "#7E786E"
+
+
+class _LogHighlighter(QSyntaxHighlighter):
+    """Tint timestamps and level tags in the dark activity log."""
+
+    _LINE_RE = QRegularExpression(
+        r"^(\[\d{2}:\d{2}:\d{2}\])\s+\[(INFO|WARNING|ERROR)\]"
+    )
+
+    def __init__(self, document) -> None:
+        super().__init__(document)
+        self._timestamp_format = QTextCharFormat()
+        self._timestamp_format.setForeground(QColor(LOG_TIMESTAMP_COLOR))
+        self._level_formats: dict[str, QTextCharFormat] = {}
+        for level, color in LOG_LEVEL_COLORS.items():
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(color))
+            if level != "INFO":
+                fmt.setFontWeight(600)
+            self._level_formats[level] = fmt
+
+    def highlightBlock(self, text: str) -> None:  # noqa: N802
+        match = self._LINE_RE.match(text)
+        if not match.hasMatch():
+            return
+        self.setFormat(
+            match.capturedStart(1),
+            match.capturedLength(1),
+            self._timestamp_format,
+        )
+        level = match.captured(2)
+        fmt = self._level_formats.get(level)
+        if fmt is not None:
+            self.setFormat(match.capturedStart(2), match.capturedLength(2), fmt)
+
 
 def _make_card(
-    title: str, icon_name: str = "", eyebrow: str = ""
+    title: str,
+    icon_name: str = "",
+    eyebrow: str = "",
+    header_widgets: Sequence[QWidget] = (),
 ) -> tuple[QFrame, QVBoxLayout]:
     card = QFrame()
     card.setProperty("card", True)
@@ -72,8 +136,70 @@ def _make_card(
 
     header_layout.addStretch()
 
+    if header_widgets:
+        header_layout.addSpacing(4)
+        for widget in header_widgets:
+            header_layout.addWidget(widget, 0, Qt.AlignVCenter)
+
     layout.addWidget(header_widget)
     return card, layout
+
+
+class _ElidedLabel(QLabel):
+    """Single-line label that elides its full text to the available width."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = text
+        self._shown_text = text
+        super().setText(text)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
+        self._apply_elide()
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full_text = text
+        self._apply_elide()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        width = self.fontMetrics().horizontalAdvance(self._full_text) + 2
+        return QSize(width, hint.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, super().minimumSizeHint().height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.FontChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.Polish,
+        ):
+            self._apply_elide()
+            self.updateGeometry()
+
+    def _apply_elide(self) -> None:
+        full = getattr(self, "_full_text", "")
+        width = self.width()
+        if width <= 0:
+            shown = full
+        else:
+            shown = self.fontMetrics().elidedText(
+                full, Qt.TextElideMode.ElideRight, width
+            )
+        if shown != getattr(self, "_shown_text", None):
+            self._shown_text = shown
+            super().setText(shown)
 
 
 def _make_flat_button(text: str) -> QPushButton:
@@ -231,9 +357,9 @@ class _LoginBrandPanel(QWidget):
         layout.addWidget(self._ticks)
         layout.addSpacing(16)
 
-        meta = QLabel(f"{APP_TITLE}  /  {APP_VERSION}", self)
+        meta = QLabel(f"{APP_TITLE} · {APP_VERSION}", self)
         meta.setObjectName("loginBrandMeta")
-        _set_tracking(meta, 0.7)
+        _set_tracking(meta, 0.3)
         layout.addWidget(meta)
 
     # -- QSS-driven palette (qproperty-* in style.qss) -------------------
